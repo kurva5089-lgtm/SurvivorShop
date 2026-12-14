@@ -1,0 +1,585 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVES & HELPERS ====================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'survivor.klan4117@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidShopSettings(data) {
+      return data.keys().hasAll([
+          'pricePerStarUah', 'referralPercent', 'newUserMaxStars',
+          'orderTimeoutMinutes', 'supportUsername', 'volumeDiscounts', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pricePerStarUah', 'referralPercent', 'newUserMaxStars',
+          'orderTimeoutMinutes', 'supportUsername', 'volumeDiscounts', 'updatedAt'
+        ])
+        && data.pricePerStarUah is number && data.pricePerStarUah >= 0.1 && data.pricePerStarUah <= 100
+        && data.referralPercent is number && data.referralPercent >= 0 && data.referralPercent <= 25
+        && data.newUserMaxStars is number && data.newUserMaxStars >= 50 && data.newUserMaxStars <= 100000
+        && data.orderTimeoutMinutes is number && data.orderTimeoutMinutes >= 5 && data.orderTimeoutMinutes <= 180
+        && isValidString(data.supportUsername, 4, 40)
+        && data.supportUsername.matches('^@[a-zA-Z0-9_]{3,32}$')
+        && data.volumeDiscounts is list && data.volumeDiscounts.size() <= 6
+        && (data.volumeDiscounts.size() == 0 || (
+          data.volumeDiscounts[0] is map
+          && data.volumeDiscounts[0].keys().hasOnly(['minStars', 'discountPercent'])
+          && data.volumeDiscounts[0].minStars is number
+          && data.volumeDiscounts[0].discountPercent is number
+        ))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminEconomics(data) {
+      return data.keys().hasAll(['costPerStarUah', 'fragmentTonRateUah', 'updatedAt'])
+        && data.keys().hasOnly(['costPerStarUah', 'fragmentTonRateUah', 'updatedAt'])
+        && data.costPerStarUah is number && data.costPerStarUah >= 0.05 && data.costPerStarUah <= 100
+        && data.fragmentTonRateUah is number && data.fragmentTonRateUah >= 1 && data.fragmentTonRateUah <= 100000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentCard(data) {
+      return data.keys().hasAll([
+          'bankName', 'cardNumber', 'cardHolder', 'isActive',
+          'dailyLimitUah', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'bankName', 'cardNumber', 'cardHolder', 'isActive',
+          'dailyLimitUah', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.bankName, 2, 48)
+        && isValidString(data.cardNumber, 16, 24)
+        && data.cardNumber.matches('^[0-9 ]{16,23}$')
+        && isValidString(data.cardHolder, 2, 80)
+        && data.isActive is bool
+        && data.dailyLimitUah is number && data.dailyLimitUah >= 0 && data.dailyLimitUah <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'telegramUsername', 'referralCode',
+          'referredByUid', 'referredByCode', 'bonusBalanceUah', 'completedOrdersCount',
+          'totalSpentUah', 'totalReferralEarnedUah', 'isBlocked', 'blockReason',
+          'lastBonusOrderId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'telegramUsername', 'referralCode',
+          'referredByUid', 'referredByCode', 'bonusBalanceUah', 'completedOrdersCount',
+          'totalSpentUah', 'totalReferralEarnedUah', 'isBlocked', 'blockReason',
+          'lastBonusOrderId', 'telegramChatId', 'lastPurchaseAtMs', 'lastReminderSentAtMs',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && isValidString(data.email, 3, 160)
+        && isValidString(data.displayName, 1, 80)
+        && isValidString(data.telegramUsername, 0, 33)
+        && data.telegramUsername.matches('^(@[a-zA-Z0-9_]{3,32})?$')
+        && isValidString(data.referralCode, 6, 12)
+        && data.referralCode.matches('^[A-Z0-9]{6,12}$')
+        && isValidString(data.referredByUid, 0, 128)
+        && isValidString(data.referredByCode, 0, 12)
+        && data.referredByCode.matches('^([A-Z0-9]{6,12})?$')
+        && data.bonusBalanceUah is number && data.bonusBalanceUah >= 0 && data.bonusBalanceUah <= 1000000
+        && data.completedOrdersCount is number && data.completedOrdersCount >= 0 && data.completedOrdersCount <= 100000
+        && data.totalSpentUah is number && data.totalSpentUah >= 0 && data.totalSpentUah <= 100000000
+        && data.totalReferralEarnedUah is number && data.totalReferralEarnedUah >= 0 && data.totalReferralEarnedUah <= 10000000
+        && data.isBlocked is bool
+        && isValidString(data.blockReason, 0, 200)
+        && isValidString(data.lastBonusOrderId, 0, 128)
+        && (!('telegramChatId' in data) || (isValidString(data.telegramChatId, 0, 20) && data.telegramChatId.matches('^([0-9]{5,20})?$')))
+        && (!('lastPurchaseAtMs' in data) || (data.lastPurchaseAtMs is number && data.lastPurchaseAtMs >= 0))
+        && (!('lastReminderSentAtMs' in data) || (data.lastReminderSentAtMs is number && data.lastReminderSentAtMs >= 0))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReferralCode(data) {
+      return data.keys().hasAll(['code', 'ownerUid', 'ownerLabel', 'createdAt'])
+        && data.keys().hasOnly(['code', 'ownerUid', 'ownerLabel', 'createdAt'])
+        && isValidString(data.code, 6, 12)
+        && data.code.matches('^[A-Z0-9]{6,12}$')
+        && isValidId(data.ownerUid)
+        && isValidString(data.ownerLabel, 1, 64)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'orderCode', 'userId', 'buyerEmail', 'recipientMode', 'recipientUsername',
+          'starsAmount', 'pricePerStarUah', 'discountPercent', 'baseTotalUah',
+          'bonusUsedUah', 'uniqueKopecks', 'payableUah', 'cardId', 'cardBank',
+          'cardNumberMasked', 'status', 'receiptHash', 'receiptFileName', 'receiptNote',
+          'bankVerifiedByAdmin', 'adminNote', 'referrerUid', 'referralBonusUah',
+          'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderCode', 'userId', 'buyerEmail', 'buyerTelegramChatId', 'recipientMode', 'recipientUsername',
+          'starsAmount', 'pricePerStarUah', 'discountPercent', 'baseTotalUah',
+          'bonusUsedUah', 'uniqueKopecks', 'payableUah', 'cardId', 'cardBank',
+          'cardNumberMasked', 'status', 'receiptHash', 'receiptFileName', 'receiptNote',
+          'bankVerifiedByAdmin', 'adminNote', 'referrerUid', 'referralBonusUah',
+          'expiresAtMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidString(data.orderCode, 6, 16)
+        && data.orderCode.matches('^[A-Z0-9\\-]{6,16}$')
+        && isValidId(data.userId)
+        && isValidString(data.buyerEmail, 3, 160)
+        && (!('buyerTelegramChatId' in data) || (isValidString(data.buyerTelegramChatId, 0, 20) && data.buyerTelegramChatId.matches('^([0-9]{5,20})?$')))
+        && data.recipientMode in ['self', 'gift']
+        && isValidString(data.recipientUsername, 4, 33)
+        && data.recipientUsername.matches('^@[a-zA-Z0-9_]{3,32}$')
+        && data.starsAmount is number && data.starsAmount >= 50 && data.starsAmount <= 50000
+        && data.pricePerStarUah is number && data.pricePerStarUah >= 0.1 && data.pricePerStarUah <= 100
+        && data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 30
+        && data.baseTotalUah is number && data.baseTotalUah >= 0 && data.baseTotalUah <= 5000000
+        && data.bonusUsedUah is number && data.bonusUsedUah >= 0 && data.bonusUsedUah <= data.baseTotalUah
+        && data.uniqueKopecks is number && data.uniqueKopecks >= 0 && data.uniqueKopecks <= 0.99
+        && data.payableUah is number && data.payableUah >= 0 && data.payableUah <= 5000000
+        && isValidString(data.cardId, 1, 128)
+        && isValidString(data.cardBank, 2, 48)
+        && isValidString(data.cardNumberMasked, 4, 32)
+        && data.status in ['awaiting_payment', 'pending_review', 'completed', 'rejected', 'expired', 'cancelled']
+        && isValidString(data.receiptHash, 0, 64)
+        && data.receiptHash.matches('^([a-f0-9]{64})?$')
+        && isValidString(data.receiptFileName, 0, 120)
+        && isValidString(data.receiptNote, 0, 240)
+        && data.bankVerifiedByAdmin is bool
+        && isValidString(data.adminNote, 0, 300)
+        && isValidString(data.referrerUid, 0, 128)
+        && data.referralBonusUah is number && data.referralBonusUah >= 0 && data.referralBonusUah <= 100000
+        && data.expiresAtMs is number && data.expiresAtMs > 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrderReceipt(data) {
+      return data.keys().hasAll(['orderId', 'userId', 'receiptHash', 'previewDataUrl', 'createdAt'])
+        && data.keys().hasOnly(['orderId', 'userId', 'receiptHash', 'previewDataUrl', 'createdAt'])
+        && isValidId(data.orderId)
+        && isValidId(data.userId)
+        && isValidString(data.receiptHash, 64, 64)
+        && data.receiptHash.matches('^[a-f0-9]{64}$')
+        && isValidString(data.previewDataUrl, 32, 160000)
+        && data.previewDataUrl.matches('^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReceiptFingerprint(data) {
+      return data.keys().hasAll(['hash', 'orderId', 'userId', 'createdAt'])
+        && data.keys().hasOnly(['hash', 'orderId', 'userId', 'createdAt'])
+        && isValidString(data.hash, 64, 64)
+        && data.hash.matches('^[a-f0-9]{64}$')
+        && isValidId(data.orderId)
+        && isValidId(data.userId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReferralEarning(data) {
+      return data.keys().hasAll([
+          'referrerUid', 'referredUserUid', 'referredUsername', 'orderId',
+          'orderCode', 'starsAmount', 'orderTotalUah', 'bonusUah', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'referrerUid', 'referredUserUid', 'referredUsername', 'orderId',
+          'orderCode', 'starsAmount', 'orderTotalUah', 'bonusUah', 'createdAt'
+        ])
+        && isValidId(data.referrerUid)
+        && isValidId(data.referredUserUid)
+        && data.referrerUid != data.referredUserUid
+        && isValidString(data.referredUsername, 1, 48)
+        && isValidId(data.orderId)
+        && isValidString(data.orderCode, 6, 16)
+        && data.starsAmount is number && data.starsAmount >= 50
+        && data.orderTotalUah is number && data.orderTotalUah >= 0
+        && data.bonusUah is number && data.bonusUah >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBlacklistEntry(data) {
+      return data.keys().hasAll(['targetIdentifier', 'targetUid', 'reason', 'blockedBy', 'createdAt'])
+        && data.keys().hasOnly(['targetIdentifier', 'targetUid', 'reason', 'blockedBy', 'createdAt'])
+        && isValidString(data.targetIdentifier, 2, 128)
+        && isValidString(data.targetUid, 0, 128)
+        && isValidString(data.reason, 2, 240)
+        && isValidId(data.blockedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBroadcast(data) {
+      return data.keys().hasAll(['title', 'body', 'audience', 'isPublished', 'createdBy', 'createdAt'])
+        && data.keys().hasOnly(['title', 'body', 'audience', 'isPublished', 'createdBy', 'createdAt'])
+        && isValidString(data.title, 2, 100)
+        && isValidString(data.body, 2, 600)
+        && data.audience in ['all', 'active_buyers']
+        && data.isPublished is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSupportTicket(data) {
+      return data.keys().hasAll([
+          'userId', 'telegramUsername', 'orderCode', 'subject',
+          'message', 'status', 'adminReply', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'telegramUsername', 'orderCode', 'subject',
+          'message', 'status', 'adminReply', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && isValidString(data.telegramUsername, 0, 33)
+        && isValidString(data.orderCode, 0, 16)
+        && isValidString(data.subject, 2, 100)
+        && isValidString(data.message, 4, 800)
+        && data.status in ['open', 'answered', 'closed']
+        && isValidString(data.adminReply, 0, 800)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRole(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedAt'])
+        && isValidId(data.uid)
+        && isValidString(data.email, 3, 160)
+        && data.grantedAt is timestamp;
+    }
+
+    // ==================== COLLECTIONS ====================
+
+    // Public shop settings (no PII or merchant cost basis)
+    match /settings/shop {
+      allow get: if true;
+      allow create, update: if isAdmin()
+        && isValidShopSettings(incoming())
+        && incoming().updatedAt == request.time;
+    }
+
+    // Private merchant economics (Fragment cost & TON rate)
+    match /admin_config/economics {
+      allow get: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidAdminEconomics(incoming())
+        && incoming().updatedAt == request.time;
+    }
+
+    // Ukrainian bank cards
+    match /payment_cards/{cardId} {
+      allow get: if isSignedIn() && isValidId(cardId) && (existing().isActive == true || isAdmin());
+      allow list: if isSignedIn() && (existing().isActive == true || isAdmin());
+      allow create: if isAdmin()
+        && isValidId(cardId)
+        && isValidPaymentCard(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(cardId)
+        && isValidPaymentCard(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(cardId);
+    }
+
+    // Private user profiles (PII isolated to owner & admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().bonusBalanceUah == 0
+        && incoming().completedOrdersCount == 0
+        && incoming().totalSpentUah == 0
+        && incoming().totalReferralEarnedUah == 0
+        && incoming().isBlocked == false
+        && incoming().blockReason == ''
+        && incoming().referredByUid == ''
+        && incoming().referredByCode == ''
+        && incoming().lastBonusOrderId == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/referral_codes/$(incoming().referralCode));
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().referralCode == existing().referralCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          // Action 1: Update display name, Telegram username, or Telegram chat ID
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'telegramUsername', 'telegramChatId', 'updatedAt'])
+          ) ||
+          // Action 2: One-time referral binding (no self-referral)
+          (
+            isOwner(userId)
+            && existing().referredByUid == ''
+            && incoming().referredByUid != ''
+            && incoming().referredByUid != request.auth.uid
+            && incoming().referredByCode != ''
+            && incoming().diff(existing()).affectedKeys().hasOnly(['referredByUid', 'referredByCode', 'updatedAt'])
+            && exists(/databases/$(database)/documents/referral_codes/$(incoming().referredByCode))
+            && get(/databases/$(database)/documents/referral_codes/$(incoming().referredByCode)).data.ownerUid == incoming().referredByUid
+          ) ||
+          // Action 3: Atomic bonus deduction synced with new order
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['bonusBalanceUah', 'lastBonusOrderId', 'updatedAt'])
+            && incoming().bonusBalanceUah >= 0
+            && incoming().bonusBalanceUah < existing().bonusBalanceUah
+            && isValidId(incoming().lastBonusOrderId)
+            && existsAfter(/databases/$(database)/documents/orders/$(incoming().lastBonusOrderId))
+            && getAfter(/databases/$(database)/documents/orders/$(incoming().lastBonusOrderId)).data.userId == request.auth.uid
+            && (existing().bonusBalanceUah - incoming().bonusBalanceUah) >= (getAfter(/databases/$(database)/documents/orders/$(incoming().lastBonusOrderId)).data.bonusUsedUah - 0.011)
+            && (existing().bonusBalanceUah - incoming().bonusBalanceUah) <= (getAfter(/databases/$(database)/documents/orders/$(incoming().lastBonusOrderId)).data.bonusUsedUah + 0.011)
+          )
+        );
+    }
+
+    // Non-PII referral code resolution index
+    match /referral_codes/{code} {
+      allow get: if isSignedIn() && isValidId(code);
+      allow create: if isVerified()
+        && isValidId(code)
+        && isValidReferralCode(incoming())
+        && incoming().code == code
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && !exists(/databases/$(database)/documents/referral_codes/$(code));
+    }
+
+    // Telegram Stars orders
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().buyerEmail == request.auth.token.email
+        && (
+          (incoming().payableUah > 0 && incoming().status == 'awaiting_payment') ||
+          (incoming().payableUah == 0 && incoming().bonusUsedUah >= incoming().baseTotalUah - 0.011 && incoming().status == 'pending_review')
+        )
+        && incoming().receiptHash == ''
+        && incoming().receiptFileName == ''
+        && incoming().bankVerifiedByAdmin == false
+        && incoming().adminNote == ''
+        && incoming().referralBonusUah == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false
+        && incoming().referrerUid == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.referredByUid
+        && (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.completedOrdersCount > 0 ||
+          !exists(/databases/$(database)/documents/settings/shop) ||
+          incoming().starsAmount <= get(/databases/$(database)/documents/settings/shop).data.newUserMaxStars
+        )
+        && (
+          incoming().bonusUsedUah == 0 ||
+          (
+            incoming().bonusUsedUah <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.bonusBalanceUah
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastBonusOrderId == orderId
+          )
+        );
+
+      allow update: if isVerified()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().orderCode == existing().orderCode
+        && incoming().userId == existing().userId
+        && incoming().buyerEmail == existing().buyerEmail
+        && incoming().recipientMode == existing().recipientMode
+        && incoming().recipientUsername == existing().recipientUsername
+        && incoming().starsAmount == existing().starsAmount
+        && incoming().pricePerStarUah == existing().pricePerStarUah
+        && incoming().discountPercent == existing().discountPercent
+        && incoming().baseTotalUah == existing().baseTotalUah
+        && incoming().bonusUsedUah == existing().bonusUsedUah
+        && incoming().uniqueKopecks == existing().uniqueKopecks
+        && incoming().payableUah == existing().payableUah
+        && incoming().cardId == existing().cardId
+        && incoming().cardBank == existing().cardBank
+        && incoming().cardNumberMasked == existing().cardNumberMasked
+        && incoming().referrerUid == existing().referrerUid
+        && incoming().expiresAtMs == existing().expiresAtMs
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Tier 1: Admin review and state resolution
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'bankVerifiedByAdmin', 'adminNote', 'referralBonusUah', 'updatedAt'
+            ])
+          ) ||
+          // Tier 2 Action A: Owner submits receipt atomically (locked if terminal)
+          (
+            existing().userId == request.auth.uid
+            && existing().status == 'awaiting_payment'
+            && incoming().status == 'pending_review'
+            && incoming().receiptHash.matches('^[a-f0-9]{64}$')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'receiptHash', 'receiptFileName', 'receiptNote', 'updatedAt'
+            ])
+            && existsAfter(/databases/$(database)/documents/receipt_fingerprints/$(incoming().receiptHash))
+            && existsAfter(/databases/$(database)/documents/order_receipts/$(orderId))
+          ) ||
+          // Tier 2 Action B: Owner cancels or marks expired while awaiting_payment
+          (
+            existing().userId == request.auth.uid
+            && existing().status == 'awaiting_payment'
+            && incoming().status in ['expired', 'cancelled']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+        );
+    }
+
+    // Isolated receipt image previews (single-doc get only, never listed)
+    match /order_receipts/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(orderId)
+        && isValidOrderReceipt(incoming())
+        && incoming().orderId == orderId
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/orders/$(orderId))
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.userId == request.auth.uid;
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // Anti-fraud SHA-256 receipt uniqueness guard
+    match /receipt_fingerprints/{hash} {
+      allow get: if isSignedIn() && isValidId(hash);
+      allow create: if isVerified()
+        && isValidId(hash)
+        && isValidReceiptFingerprint(incoming())
+        && incoming().hash == hash
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && !exists(/databases/$(database)/documents/receipt_fingerprints/$(hash));
+    }
+
+    // Referral earnings ledger (created strictly by admin upon order approval)
+    match /referral_earnings/{earningId} {
+      allow get: if isSignedIn() && isValidId(earningId) && (existing().referrerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().referrerUid == request.auth.uid || isAdmin());
+      allow create: if isAdmin()
+        && isValidId(earningId)
+        && isValidReferralEarning(incoming())
+        && incoming().createdAt == request.time;
+    }
+
+    // Anti-fraud blacklist (admin only)
+    match /blacklist/{entryId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(entryId)
+        && isValidBlacklistEntry(incoming())
+        && incoming().blockedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isAdmin() && isValidId(entryId);
+    }
+
+    // Admin broadcasts delivered to Mini App users
+    match /broadcasts/{broadcastId} {
+      allow get: if isSignedIn() && isValidId(broadcastId) && (existing().isPublished == true || isAdmin());
+      allow list: if isSignedIn() && (existing().isPublished == true || isAdmin());
+      allow create: if isAdmin()
+        && isValidId(broadcastId)
+        && isValidBroadcast(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(broadcastId)
+        && isValidBroadcast(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(broadcastId);
+    }
+
+    // Support tickets
+    match /support_tickets/{ticketId} {
+      allow get: if isSignedIn() && isValidId(ticketId) && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isVerified()
+        && isValidId(ticketId)
+        && isValidSupportTicket(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().adminReply == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(ticketId)
+        && isValidSupportTicket(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminReply', 'updatedAt']);
+    }
+
+    // Delegated admin roles
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(uid)
+        && isValidAdminRole(incoming())
+        && incoming().uid == uid
+        && incoming().grantedAt == request.time;
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+  }
+}

@@ -1,0 +1,282 @@
+{
+  "entities": {
+    "ShopSettings": {
+      "title": "ShopSettings",
+      "description": "Public pricing, limits, and volume discount configuration for Survivor Shop",
+      "type": "object",
+      "properties": {
+        "pricePerStarUah": { "type": "number", "description": "Selling price of 1 Telegram Star in UAH (default 0.77)" },
+        "referralPercent": { "type": "number", "description": "Lifetime referral commission percentage (default 2)" },
+        "newUserMaxStars": { "type": "number", "description": "Maximum Stars per order for users with 0 completed orders" },
+        "orderTimeoutMinutes": { "type": "number", "description": "Unpaid order expiration window in minutes (default 30)" },
+        "supportUsername": { "type": "string", "maxLength": 40, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
+        "volumeDiscounts": { "type": "array", "description": "Up to 6 volume discount tiers" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pricePerStarUah", "referralPercent", "newUserMaxStars", "orderTimeoutMinutes", "supportUsername", "volumeDiscounts", "updatedAt"]
+    },
+    "AdminEconomics": {
+      "title": "AdminEconomics",
+      "description": "Private merchant cost basis for Fragment TON procurement and net margin calculation",
+      "type": "object",
+      "properties": {
+        "costPerStarUah": { "type": "number", "description": "Internal cost per 1 Star in UAH" },
+        "fragmentTonRateUah": { "type": "number", "description": "Reference TON rate in UAH" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["costPerStarUah", "fragmentTonRateUah", "updatedAt"]
+    },
+    "PaymentCard": {
+      "title": "PaymentCard",
+      "description": "Ukrainian bank card details for receiving UAH transfers",
+      "type": "object",
+      "properties": {
+        "bankName": { "type": "string", "maxLength": 48 },
+        "cardNumber": { "type": "string", "maxLength": 24, "pattern": "^[0-9 ]{16,23}$" },
+        "cardHolder": { "type": "string", "maxLength": 80 },
+        "isActive": { "type": "boolean" },
+        "dailyLimitUah": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["bankName", "cardNumber", "cardHolder", "isActive", "dailyLimitUah", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account with Telegram username, referral links, bonus balance, and anti-fraud flags",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "telegramUsername": { "type": "string", "maxLength": 33, "pattern": "^(@[a-zA-Z0-9_]{3,32})?$" },
+        "referralCode": { "type": "string", "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "referredByUid": { "type": "string", "maxLength": 128 },
+        "referredByCode": { "type": "string", "maxLength": 12, "pattern": "^([A-Z0-9]{6,12})?$" },
+        "bonusBalanceUah": { "type": "number" },
+        "completedOrdersCount": { "type": "number" },
+        "totalSpentUah": { "type": "number" },
+        "totalReferralEarnedUah": { "type": "number" },
+        "isBlocked": { "type": "boolean" },
+        "blockReason": { "type": "string", "maxLength": 200 },
+        "lastBonusOrderId": { "type": "string", "maxLength": 128 },
+        "telegramChatId": { "type": "string", "maxLength": 20, "pattern": "^([0-9]{5,20})?$" },
+        "lastPurchaseAtMs": { "type": "number" },
+        "lastReminderSentAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "email", "displayName", "telegramUsername", "referralCode",
+        "referredByUid", "referredByCode", "bonusBalanceUah", "completedOrdersCount",
+        "totalSpentUah", "totalReferralEarnedUah", "isBlocked", "blockReason",
+        "lastBonusOrderId", "createdAt", "updatedAt"
+      ]
+    },
+    "ReferralCodeIndex": {
+      "title": "ReferralCodeIndex",
+      "description": "Non-PII lookup mapping a referral code to its owner UID",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 12, "pattern": "^[A-Z0-9]{6,12}$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "ownerLabel": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "ownerUid", "ownerLabel", "createdAt"]
+    },
+    "StarOrder": {
+      "title": "StarOrder",
+      "description": "Telegram Stars purchase order with anti-fraud code, unique kopecks, and status lifecycle",
+      "type": "object",
+      "properties": {
+        "orderCode": { "type": "string", "maxLength": 16, "pattern": "^[A-Z0-9\\-]{6,16}$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "buyerEmail": { "type": "string", "maxLength": 160 },
+        "buyerTelegramChatId": { "type": "string", "maxLength": 20, "pattern": "^([0-9]{5,20})?$" },
+        "recipientMode": { "type": "string", "enum": ["self", "gift"] },
+        "recipientUsername": { "type": "string", "maxLength": 33, "pattern": "^@[a-zA-Z0-9_]{3,32}$" },
+        "starsAmount": { "type": "number" },
+        "pricePerStarUah": { "type": "number" },
+        "discountPercent": { "type": "number" },
+        "baseTotalUah": { "type": "number" },
+        "bonusUsedUah": { "type": "number" },
+        "uniqueKopecks": { "type": "number" },
+        "payableUah": { "type": "number" },
+        "cardId": { "type": "string", "maxLength": 128 },
+        "cardBank": { "type": "string", "maxLength": 48 },
+        "cardNumberMasked": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["awaiting_payment", "pending_review", "completed", "rejected", "expired", "cancelled"] },
+        "receiptHash": { "type": "string", "maxLength": 64, "pattern": "^([a-f0-9]{64})?$" },
+        "receiptFileName": { "type": "string", "maxLength": 120 },
+        "receiptNote": { "type": "string", "maxLength": 240 },
+        "bankVerifiedByAdmin": { "type": "boolean" },
+        "adminNote": { "type": "string", "maxLength": 300 },
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referralBonusUah": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "orderCode", "userId", "buyerEmail", "recipientMode", "recipientUsername",
+        "starsAmount", "pricePerStarUah", "discountPercent", "baseTotalUah",
+        "bonusUsedUah", "uniqueKopecks", "payableUah", "cardId", "cardBank",
+        "cardNumberMasked", "status", "receiptHash", "receiptFileName", "receiptNote",
+        "bankVerifiedByAdmin", "adminNote", "referrerUid", "referralBonusUah",
+        "expiresAtMs", "createdAt", "updatedAt"
+      ]
+    },
+    "OrderReceipt": {
+      "title": "OrderReceipt",
+      "description": "Isolated compressed receipt image preview for admin verification",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "receiptHash": { "type": "string", "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "previewDataUrl": { "type": "string", "maxLength": 160000, "pattern": "^data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "userId", "receiptHash", "previewDataUrl", "createdAt"]
+    },
+    "ReceiptFingerprint": {
+      "title": "ReceiptFingerprint",
+      "description": "SHA-256 uniqueness guard enforcing one receipt per order",
+      "type": "object",
+      "properties": {
+        "hash": { "type": "string", "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hash", "orderId", "userId", "createdAt"]
+    },
+    "ReferralEarning": {
+      "title": "ReferralEarning",
+      "description": "2% lifetime referral bonus ledger entry created upon admin order completion",
+      "type": "object",
+      "properties": {
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referredUserUid": { "type": "string", "maxLength": 128 },
+        "referredUsername": { "type": "string", "maxLength": 48 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderCode": { "type": "string", "maxLength": 16 },
+        "starsAmount": { "type": "number" },
+        "orderTotalUah": { "type": "number" },
+        "bonusUah": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referrerUid", "referredUserUid", "referredUsername", "orderId", "orderCode", "starsAmount", "orderTotalUah", "bonusUah", "createdAt"]
+    },
+    "BlacklistEntry": {
+      "title": "BlacklistEntry",
+      "description": "Admin-managed anti-fraud blacklist record",
+      "type": "object",
+      "properties": {
+        "targetIdentifier": { "type": "string", "maxLength": 128 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "blockedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetIdentifier", "targetUid", "reason", "blockedBy", "createdAt"]
+    },
+    "BroadcastMessage": {
+      "title": "BroadcastMessage",
+      "description": "Admin broadcast notification delivered inside the Mini App",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 100 },
+        "body": { "type": "string", "maxLength": 600 },
+        "audience": { "type": "string", "enum": ["all", "active_buyers"] },
+        "isPublished": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "body", "audience", "isPublished", "createdBy", "createdAt"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "User support ticket linked to an optional order code",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "telegramUsername": { "type": "string", "maxLength": 33 },
+        "orderCode": { "type": "string", "maxLength": 16 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "message": { "type": "string", "maxLength": 800 },
+        "status": { "type": "string", "enum": ["open", "answered", "closed"] },
+        "adminReply": { "type": "string", "maxLength": 800 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "telegramUsername", "orderCode", "subject", "message", "status", "adminReply", "createdAt", "updatedAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Delegated admin record keyed by Firebase Auth UID",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    }
+  },
+  "firestore": {
+    "/settings/shop": {
+      "schema": { "$ref": "#/entities/ShopSettings" },
+      "description": "Public pricing, limits, and volume discounts"
+    },
+    "/admin_config/economics": {
+      "schema": { "$ref": "#/entities/AdminEconomics" },
+      "description": "Admin-only cost basis and Fragment TON rate"
+    },
+    "/payment_cards/{cardId}": {
+      "schema": { "$ref": "#/entities/PaymentCard" },
+      "description": "Active Ukrainian payment cards"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User accounts isolated to owner and admins"
+    },
+    "/referral_codes/{code}": {
+      "schema": { "$ref": "#/entities/ReferralCodeIndex" },
+      "description": "Non-PII referral code lookup index"
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/StarOrder" },
+      "description": "Telegram Stars purchase orders"
+    },
+    "/order_receipts/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderReceipt" },
+      "description": "Isolated receipt preview images keyed by orderId"
+    },
+    "/receipt_fingerprints/{hash}": {
+      "schema": { "$ref": "#/entities/ReceiptFingerprint" },
+      "description": "SHA-256 deduplication index enforcing one receipt per order"
+    },
+    "/referral_earnings/{earningId}": {
+      "schema": { "$ref": "#/entities/ReferralEarning" },
+      "description": "Lifetime 2% referral earnings ledger"
+    },
+    "/blacklist/{entryId}": {
+      "schema": { "$ref": "#/entities/BlacklistEntry" },
+      "description": "Admin anti-fraud blacklist entries"
+    },
+    "/broadcasts/{broadcastId}": {
+      "schema": { "$ref": "#/entities/BroadcastMessage" },
+      "description": "Admin broadcast notifications for Mini App users"
+    },
+    "/support_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Customer support inquiries and admin replies"
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Delegated admin authorization documents"
+    }
+  }
+}

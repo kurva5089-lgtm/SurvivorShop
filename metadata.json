@@ -1,0 +1,6 @@
+{
+  "name": "Survivor Shop",
+  "description": "Telegram Mini App для покупки Telegram Stars в Украине с оплатой на карту, реферальной системой 2% и админ-панелью проверки чеков.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
