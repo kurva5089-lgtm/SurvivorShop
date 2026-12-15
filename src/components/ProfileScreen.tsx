@@ -409,10 +409,11 @@ export function ProfileScreen({
                   className="w-full text-left p-4 hover:bg-white/[0.02] flex items-center justify-between gap-3 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    {ord.itemType === 'nft' && ord.nftImageUrl ? (
+                    {(ord.itemType === 'nft' && ord.nftImageUrl) ||
+                    (ord.itemType === 'service' && ord.serviceImageUrl) ? (
                       <img
-                        src={ord.nftImageUrl}
-                        alt={ord.nftTitle || 'NFT'}
+                        src={ord.itemType === 'nft' ? ord.nftImageUrl : ord.serviceImageUrl}
+                        alt={ord.nftTitle || ord.serviceTitle || 'Товар'}
                         referrerPolicy="no-referrer"
                         className="w-10 h-10 rounded-xl object-cover border border-white/10 shrink-0"
                       />
@@ -423,7 +424,7 @@ export function ProfileScreen({
                     )}
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-white truncate">
-                        {ord.itemType === 'nft'
+                        {ord.itemType === 'nft' || ord.itemType === 'service'
                           ? `${formatOrderItemSummary(ord)} · ${ord.recipientUsername}`
                           : `Telegram Stars · ${formatOrderItemSummary(ord)} · ${ord.recipientUsername}`}
                       </p>

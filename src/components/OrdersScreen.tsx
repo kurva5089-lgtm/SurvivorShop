@@ -165,14 +165,15 @@ export function OrdersScreen({
                 className="w-full text-left p-5 hover:bg-white/[0.03] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4 cursor-pointer"
               >
                 <div className="flex items-center gap-3.5 min-w-0">
-                  {order.itemType === 'nft' && order.nftImageUrl && (
+                  {(order.itemType === 'nft' && order.nftImageUrl) ||
+                  (order.itemType === 'service' && order.serviceImageUrl) ? (
                     <img
-                      src={order.nftImageUrl}
-                      alt={order.nftTitle || 'NFT'}
+                      src={order.itemType === 'nft' ? order.nftImageUrl : order.serviceImageUrl}
+                      alt={order.nftTitle || order.serviceTitle || 'Товар'}
                       referrerPolicy="no-referrer"
                       className="w-12 h-12 rounded-xl object-cover border border-white/10 shrink-0"
                     />
-                  )}
+                  ) : null}
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                       <span className="font-mono text-white font-semibold">{order.orderCode}</span>
@@ -186,9 +187,19 @@ export function OrdersScreen({
                       {formatOrderItemSummary(order)}{' '}
                       <span className="text-sm font-normal text-slate-400">
                         → {order.recipientUsername}{' '}
-                        {order.recipientMode === 'gift' ? '(подарок)' : '(себе)'}
+                        {order.itemType === 'service'
+                          ? ''
+                          : order.recipientMode === 'gift'
+                            ? '(подарок)'
+                            : '(себе)'}
                       </span>
                     </p>
+
+                    {order.serviceTargetUrl && (
+                      <p className="text-xs text-[#F5B731] truncate max-w-xl">
+                        Цель: {order.serviceTargetUrl}
+                      </p>
+                    )}
 
                     {order.adminNote && (
                       <p className="text-xs text-slate-400 truncate max-w-xl">

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import { NFT_CATALOG_BY_ID } from './src/lib/nftCatalog';
+import { SERVICES_CATALOG_BY_ID } from './src/lib/servicesCatalog';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -254,11 +255,16 @@ interface StarOrder {
   userId: string;
   buyerEmail: string;
   buyerTelegramChatId: string;
-  itemType?: 'stars' | 'nft';
+  itemType?: 'stars' | 'nft' | 'service';
   nftId?: string;
   nftTitle?: string;
   nftImageUrl?: string;
   nftUnitPriceUah?: number;
+  serviceId?: string;
+  serviceTitle?: string;
+  serviceImageUrl?: string;
+  serviceUnitPriceUah?: number;
+  serviceTargetUrl?: string;
   quantity?: number;
   recipientMode: 'self' | 'gift';
   recipientUsername: string;
@@ -287,9 +293,12 @@ interface StarOrder {
 }
 
 function getServerOrderItemLabel(order: StarOrder): string {
+  const qty = order.quantity && order.quantity > 1 ? ` × ${order.quantity}` : '';
   if (order.itemType === 'nft' && order.nftTitle) {
-    const qty = order.quantity && order.quantity > 1 ? ` × ${order.quantity}` : '';
     return `${order.nftTitle}${qty}`;
+  }
+  if (order.itemType === 'service' && order.serviceTitle) {
+    return `${order.serviceTitle}${qty}`;
   }
   return `${order.starsAmount.toLocaleString('ru-RU')} ⭐`;
 }
@@ -1200,8 +1209,9 @@ async function forwardReceiptToAdminTelegram(params: {
   const caption =
     `🧾 <b>Новая квитанция (${sourceLabel}) на проверку</b>\n\n` +
     `• <b>Код заказа:</b> <code>${escapeHtml(order.orderCode)}</code>\n` +
-    `• <b>${order.itemType === 'nft' ? 'Товар' : 'Пакет'}:</b> ${escapeHtml(getServerOrderItemLabel(order))} (${modeLabel})\n` +
+    `• <b>${order.itemType === 'nft' ? 'Товар' : order.itemType === 'service' ? 'Услуга' : 'Пакет'}:</b> ${escapeHtml(getServerOrderItemLabel(order))} (${modeLabel})\n` +
     `• <b>Получатель:</b> ${escapeHtml(order.recipientUsername)}\n` +
+    (order.serviceTargetUrl ? `• <b>Цель/ссылка:</b> ${escapeHtml(order.serviceTargetUrl)}\n` : '') +
     `• <b>Точная сумма:</b> <b>${order.payableUah.toFixed(2)} грн</b>` +
     (order.bonusUsedUah > 0 ? ` (+ ${order.bonusUsedUah.toFixed(2)} грн бонусами)` : '') +
     `\n• <b>Банк:</b> ${escapeHtml(order.cardBank)}\n` +
@@ -1271,12 +1281,16 @@ async function sendStartWelcome(params: {
   const { chatId, firstName, refCode, miniAppBaseUrl } = params;
   const openUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode });
   const nftUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode, tab: 'nft' });
+  const servicesUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode, tab: 'services' });
   const giftUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode, tab: 'buy', mode: 'gift' });
   const friendsUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode, tab: 'friends' });
 
   const inlineKeyboard: Array<Array<Record<string, unknown>>> = [
     [webAppOrCallbackBtn('⭐ Открыть магазин (Мини-апп)', openUrl, 'buy_in_bot:self')],
-    [webAppOrCallbackBtn('🎨 NFT-маркет (108 коллекций)', nftUrl, 'buy_in_bot:self')],
+    [
+      webAppOrCallbackBtn('🎨 NFT-маркет (108)', nftUrl, 'buy_in_bot:self'),
+      webAppOrCallbackBtn('🛠 Услуги (22)', servicesUrl, 'buy_in_bot:self'),
+    ],
     [
       webAppOrCallbackBtn('🎁 Купить в подарок', giftUrl, 'buy_in_bot:gift'),
       webAppOrCallbackBtn('👥 Рефералка 2%', friendsUrl, 'show_ref'),
@@ -2774,8 +2788,10 @@ async function startServer() {
     }
 
     const body = req.body as {
-      itemType?: 'stars' | 'nft';
+      itemType?: 'stars' | 'nft' | 'service';
       nftId?: string;
+      serviceId?: string;
+      serviceTargetUrl?: string;
       quantity?: number;
       starsAmount?: number;
       recipientMode?: 'self' | 'gift';
@@ -2784,7 +2800,8 @@ async function startServer() {
       useBonusBalance?: boolean;
     };
 
-    const itemType: 'stars' | 'nft' = body.itemType === 'nft' ? 'nft' : 'stars';
+    const itemType: 'stars' | 'nft' | 'service' =
+      body.itemType === 'nft' ? 'nft' : body.itemType === 'service' ? 'service' : 'stars';
     const recipientMode: 'self' | 'gift' = body.recipientMode === 'gift' ? 'gift' : 'self';
     const recipientUsername = normalizeTgUsername(String(body.recipientUsername || ''));
 
@@ -2811,6 +2828,11 @@ async function startServer() {
     let nftTitle: string | undefined;
     let nftImageUrl: string | undefined;
     let nftUnitPriceUah: number | undefined;
+    let serviceId: string | undefined;
+    let serviceTitle: string | undefined;
+    let serviceImageUrl: string | undefined;
+    let serviceUnitPriceUah: number | undefined;
+    let serviceTargetUrl: string | undefined;
     let quantity: number | undefined;
 
     if (itemType === 'nft') {
@@ -2827,6 +2849,26 @@ async function startServer() {
       nftUnitPriceUah = catalogItem.priceUah;
       quantity = qty;
       baseTotalUah = round2(catalogItem.priceUah * qty);
+    } else if (itemType === 'service') {
+      const requestedServiceId = String(body.serviceId || '').trim();
+      const catalogService = SERVICES_CATALOG_BY_ID[requestedServiceId];
+      if (!catalogService) {
+        res.status(400).json({ error: 'Выбранная услуга не найдена в каталоге.' });
+        return;
+      }
+      const targetUrl = String(body.serviceTargetUrl || '').trim().slice(0, 240);
+      if (catalogService.requiresLink && targetUrl.length < 3) {
+        res.status(400).json({ error: `Укажите ${catalogService.targetLabel.toLowerCase()}.` });
+        return;
+      }
+      const qty = Math.max(1, Math.min(20, Math.round(Number(body.quantity || 1))));
+      serviceId = catalogService.id;
+      serviceTitle = catalogService.title;
+      serviceImageUrl = catalogService.imageUrl;
+      serviceUnitPriceUah = catalogService.priceUah;
+      serviceTargetUrl = targetUrl || undefined;
+      quantity = qty;
+      baseTotalUah = round2(catalogService.priceUah * qty);
     } else {
       starsAmount = Math.round(Number(body.starsAmount || 0));
       if (starsAmount < 50 || starsAmount > 50000) {
@@ -2876,6 +2918,11 @@ async function startServer() {
       nftTitle,
       nftImageUrl,
       nftUnitPriceUah,
+      serviceId,
+      serviceTitle,
+      serviceImageUrl,
+      serviceUnitPriceUah,
+      serviceTargetUrl,
       quantity,
       recipientMode,
       recipientUsername,

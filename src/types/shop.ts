@@ -111,11 +111,16 @@ export interface StarOrder {
   userId: string;
   buyerEmail: string;
   buyerTelegramChatId?: string;
-  itemType?: 'stars' | 'nft';
+  itemType?: 'stars' | 'nft' | 'service';
   nftId?: string;
   nftTitle?: string;
   nftImageUrl?: string;
   nftUnitPriceUah?: number;
+  serviceId?: string;
+  serviceTitle?: string;
+  serviceImageUrl?: string;
+  serviceUnitPriceUah?: number;
+  serviceTargetUrl?: string;
   quantity?: number;
   recipientMode: 'self' | 'gift';
   recipientUsername: string;
@@ -195,7 +200,16 @@ export interface SupportTicket {
   updatedAt?: ShopTimestamp;
 }
 
-export type AppScreen = 'home' | 'buy' | 'nft' | 'payment' | 'orders' | 'friends' | 'profile' | 'admin';
+export type AppScreen =
+  | 'home'
+  | 'buy'
+  | 'nft'
+  | 'services'
+  | 'payment'
+  | 'orders'
+  | 'friends'
+  | 'profile'
+  | 'admin';
 
 export const ORDER_STATUS_META: Record<OrderStatus, { label: string; tone: string }> = {
   awaiting_payment: { label: 'Ожидает оплату', tone: 'text-amber-300' },
@@ -206,10 +220,15 @@ export const ORDER_STATUS_META: Record<OrderStatus, { label: string; tone: strin
   cancelled: { label: 'Отменён', tone: 'text-slate-400' },
 };
 
-export function formatOrderItemSummary(order: Pick<StarOrder, 'itemType' | 'nftTitle' | 'quantity' | 'starsAmount'>): string {
+export function formatOrderItemSummary(
+  order: Pick<StarOrder, 'itemType' | 'nftTitle' | 'serviceTitle' | 'quantity' | 'starsAmount'>,
+): string {
+  const qty = order.quantity && order.quantity > 1 ? ` × ${order.quantity}` : '';
   if (order.itemType === 'nft' && order.nftTitle) {
-    const qty = order.quantity && order.quantity > 1 ? ` × ${order.quantity}` : '';
     return `${order.nftTitle}${qty}`;
+  }
+  if (order.itemType === 'service' && order.serviceTitle) {
+    return `${order.serviceTitle}${qty}`;
   }
   return `${order.starsAmount.toLocaleString('ru-RU')} ⭐`;
 }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   ArrowRight,
+  Briefcase,
   Check,
   ChevronRight,
   Copy,
@@ -220,6 +221,14 @@ export function HomeScreen({
             >
               <Sparkles className="w-4 h-4 text-[#F5B731]" />
               NFT-маркет ({NFT_CATALOG.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('services')}
+              className="h-12 px-5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white font-medium text-sm inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Briefcase className="w-4 h-4 text-[#F5B731]" />
+              Услуги (22)
             </button>
             <button
               type="button"

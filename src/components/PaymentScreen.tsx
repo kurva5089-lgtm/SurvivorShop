@@ -193,7 +193,9 @@ export function PaymentScreen({
                 {order.status === 'pending_review' &&
                   (order.itemType === 'nft'
                     ? 'Чек принят. Администратор сверит поступление в банковском приложении и свяжется с вами для выбора модели NFT.'
-                    : 'Чек принят. Администратор сверит поступление в банковском приложении и отправит Stars на ваш Telegram.')}
+                    : order.itemType === 'service'
+                      ? 'Чек принят. Администратор сверит поступление в банковском приложении и приступит к выполнению услуги.'
+                      : 'Чек принят. Администратор сверит поступление в банковском приложении и отправит Stars на ваш Telegram.')}
                 {order.status === 'completed' &&
                   `${formatOrderItemSummary(order)} успешно оформлено для получателя ${order.recipientUsername}.`}
                 {order.status === 'rejected' &&
@@ -207,7 +209,9 @@ export function PaymentScreen({
 
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pt-4 border-t border-white/8 text-sm">
             <div>
-              <p className="text-xs text-slate-400">{order.itemType === 'nft' ? 'Товар' : 'Пакет'}</p>
+              <p className="text-xs text-slate-400">
+                {order.itemType === 'nft' ? 'Товар' : order.itemType === 'service' ? 'Услуга' : 'Пакет'}
+              </p>
               <p className="font-mono font-semibold text-white tabular-nums mt-0.5">
                 {formatOrderItemSummary(order)}
               </p>
@@ -246,21 +250,31 @@ export function PaymentScreen({
           <div className="lg:col-span-6 bg-[#121824] border border-white/8 rounded-2xl p-6 space-y-5">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                {order.itemType === 'nft' && order.nftImageUrl && (
+                {(order.itemType === 'nft' && order.nftImageUrl) ||
+                (order.itemType === 'service' && order.serviceImageUrl) ? (
                   <img
-                    src={order.nftImageUrl}
-                    alt={order.nftTitle || 'NFT'}
+                    src={order.itemType === 'nft' ? order.nftImageUrl : order.serviceImageUrl}
+                    alt={order.nftTitle || order.serviceTitle || 'Товар'}
                     referrerPolicy="no-referrer"
                     className="w-12 h-12 rounded-xl object-cover border border-white/10 shrink-0"
                   />
-                )}
+                ) : null}
                 <div className="min-w-0">
                   <h1 className="text-xl font-bold text-white truncate">
-                    {order.itemType === 'nft' && order.nftTitle ? order.nftTitle : 'Оплата на карту'}
+                    {order.itemType === 'nft' && order.nftTitle
+                      ? order.nftTitle
+                      : order.itemType === 'service' && order.serviceTitle
+                        ? order.serviceTitle
+                        : 'Оплата на карту'}
                   </h1>
                   <p className="text-xs text-slate-400 mt-0.5 truncate">
                     {order.cardBank} · {card?.cardHolder || 'Карта Украины'} · {order.recipientUsername}
                   </p>
+                  {order.serviceTargetUrl && (
+                    <p className="text-[11px] font-mono text-[#F5B731] truncate mt-0.5">
+                      Цель: {order.serviceTargetUrl}
+                    </p>
+                  )}
                 </div>
               </div>
               <div className="text-right shrink-0">

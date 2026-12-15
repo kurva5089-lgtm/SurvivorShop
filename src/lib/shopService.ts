@@ -428,6 +428,87 @@ export async function createNftOrder(params: {
   return res.order;
 }
 
+export async function createServiceOrder(params: {
+  profile: UserProfile;
+  settings: ShopSettings;
+  card: PaymentCard;
+  serviceId: string;
+  serviceTitle: string;
+  serviceImageUrl: string;
+  serviceUnitPriceUah: number;
+  serviceTargetUrl: string;
+  quantity: number;
+  recipientUsername: string;
+  useBonusBalance: boolean;
+}): Promise<StarOrder> {
+  const qty = Math.max(1, Math.min(20, Math.round(params.quantity || 1)));
+  if (isBackendOfflineMode()) {
+    const now = Date.now();
+    const baseTotalUah = round2(params.serviceUnitPriceUah * qty);
+    const bonusUsedUah = params.useBonusBalance
+      ? round2(Math.min(params.profile.bonusBalanceUah, baseTotalUah))
+      : 0;
+    const remaining = round2(Math.max(0, baseTotalUah - bonusUsedUah));
+    const uniqueKopecks = remaining > 0 ? generateUniqueKopecks() : 0;
+    const payableUah = round2(remaining + uniqueKopecks);
+    const order: StarOrder = {
+      id: `ord_${now}`,
+      orderCode: generateOrderCode(),
+      userId: params.profile.uid,
+      buyerEmail: params.profile.telegramUsername || params.profile.uid,
+      buyerTelegramChatId: params.profile.telegramChatId || '',
+      itemType: 'service',
+      serviceId: params.serviceId,
+      serviceTitle: params.serviceTitle,
+      serviceImageUrl: params.serviceImageUrl,
+      serviceUnitPriceUah: params.serviceUnitPriceUah,
+      serviceTargetUrl: params.serviceTargetUrl.trim(),
+      quantity: qty,
+      recipientMode: 'self',
+      recipientUsername: normalizeUsername(params.recipientUsername),
+      starsAmount: 0,
+      pricePerStarUah: 0,
+      discountPercent: 0,
+      baseTotalUah,
+      bonusUsedUah,
+      uniqueKopecks,
+      payableUah,
+      cardId: params.card.id,
+      cardBank: params.card.bankName,
+      cardNumberMasked: maskCardNumber(params.card.cardNumber),
+      status: payableUah === 0 ? 'pending_review' : 'awaiting_payment',
+      receiptHash: '',
+      receiptFileName: '',
+      receiptNote: '',
+      bankVerifiedByAdmin: false,
+      adminNote: '',
+      referrerUid: params.profile.referredByUid || '',
+      referralBonusUah: 0,
+      expiresAtMs: now + params.settings.orderTimeoutMinutes * 60 * 1000,
+      createdAt: now,
+      updatedAt: now,
+    };
+    fallbackOrders = [order, ...fallbackOrders];
+    return order;
+  }
+
+  const res = await apiRequest<{ order: StarOrder }>('/api/shop/orders', {
+    method: 'POST',
+    body: {
+      itemType: 'service',
+      serviceId: params.serviceId,
+      serviceTargetUrl: params.serviceTargetUrl.trim(),
+      quantity: qty,
+      recipientMode: 'self',
+      recipientUsername: params.recipientUsername,
+      cardId: params.card.id,
+      useBonusBalance: params.useBonusBalance,
+    },
+    requireToken: true,
+  });
+  return res.order;
+}
+
 export async function submitOrderReceipt(params: {
   order: StarOrder;
   receiptHash: string;

@@ -841,7 +841,7 @@ export function AdminDashboard({
                 <div className="xl:col-span-7 bg-[#121824] border border-white/8 rounded-2xl p-5 sm:p-6 space-y-5">
                   {!selectedOrder ? (
                     <p className="text-sm text-slate-400">
-                      Выберите заказ слева для сверки чека и подтверждения выдачи Stars.
+                      Выберите заказ слева для сверки чека и подтверждения выдачи.
                     </p>
                   ) : (
                     <>
@@ -864,6 +864,11 @@ export function AdminDashboard({
                             Покупатель: {selectedOrder.buyerEmail} · {selectedOrder.cardBank} (
                             {selectedOrder.cardNumberMasked})
                           </p>
+                          {selectedOrder.serviceTargetUrl && (
+                            <p className="text-xs text-[#F5B731] font-mono mt-1 break-all">
+                              Цель / ссылка: {selectedOrder.serviceTargetUrl}
+                            </p>
+                          )}
                         </div>
 
                         <div className="text-right">
