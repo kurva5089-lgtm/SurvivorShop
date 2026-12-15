@@ -867,13 +867,22 @@ async function callTelegramJson(
   if (!token) {
     return { ok: false, description: 'TELEGRAM_BOT_TOKEN не задан в Secrets.' };
   }
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal,
-  });
-  return (await response.json()) as TelegramApiResult;
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    const text = await response.text();
+    try {
+      return JSON.parse(text) as TelegramApiResult;
+    } catch {
+      return { ok: false, description: `HTTP ${response.status}: ${text.slice(0, 140)}` };
+    }
+  } catch (err) {
+    return { ok: false, description: err instanceof Error ? err.message : 'Telegram network error' };
+  }
 }
 
 async function sendTelegramPhotoBuffer(params: {
@@ -888,21 +897,30 @@ async function sendTelegramPhotoBuffer(params: {
   if (!token) {
     return { ok: false, description: 'TELEGRAM_BOT_TOKEN не задан в Secrets.' };
   }
-  const form = new FormData();
-  form.append('chat_id', params.chatId);
-  form.append('caption', params.caption.slice(0, 1020));
-  form.append('parse_mode', 'HTML');
-  if (params.replyMarkup) {
-    form.append('reply_markup', JSON.stringify(params.replyMarkup));
-  }
-  const blob = new Blob([new Uint8Array(params.buffer)], { type: params.mimeType });
-  form.append('photo', blob, params.filename);
+  try {
+    const form = new FormData();
+    form.append('chat_id', params.chatId);
+    form.append('caption', params.caption.slice(0, 1020));
+    form.append('parse_mode', 'HTML');
+    if (params.replyMarkup) {
+      form.append('reply_markup', JSON.stringify(params.replyMarkup));
+    }
+    const blob = new Blob([new Uint8Array(params.buffer)], { type: params.mimeType });
+    form.append('photo', blob, params.filename);
 
-  const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-    method: 'POST',
-    body: form,
-  });
-  return (await response.json()) as TelegramApiResult;
+    const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+      method: 'POST',
+      body: form,
+    });
+    const text = await response.text();
+    try {
+      return JSON.parse(text) as TelegramApiResult;
+    } catch {
+      return { ok: false, description: `HTTP ${response.status}: ${text.slice(0, 140)}` };
+    }
+  } catch (err) {
+    return { ok: false, description: err instanceof Error ? err.message : 'Telegram photo upload error' };
+  }
 }
 
 // ============================================================================
@@ -1220,12 +1238,18 @@ async function forwardReceiptToAdminTelegram(params: {
     (order.receiptNote ? `• <b>Комментарий:</b> ${escapeHtml(order.receiptNote)}\n` : '') +
     `\n⚠️ Сверьте поступление в банковском приложении и подтвердите выдачу.`;
 
-  const replyMarkup = {
+  const baseApproveKeyboard = {
     inline_keyboard: [
       [
         { text: '✅ Подтвердить и выдать', callback_data: `adm_approve:${order.id}` },
         { text: '❌ Отклонить', callback_data: `adm_reject:${order.id}` },
       ],
+    ],
+  };
+
+  const replyMarkup = {
+    inline_keyboard: [
+      ...baseApproveKeyboard.inline_keyboard,
       [
         webAppOrCallbackBtn(
           '🛡 Открыть очередь чеков (Мини-апп)',
@@ -1237,34 +1261,76 @@ async function forwardReceiptToAdminTelegram(params: {
   };
 
   if (telegramFileId) {
-    return callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
+    const first = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
       chat_id: ADMIN_CHAT_ID,
       [isDocument ? 'document' : 'photo']: telegramFileId,
       caption,
       parse_mode: 'HTML',
       reply_markup: replyMarkup,
     });
+    if (first.ok) return first;
+    const retry = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
+      chat_id: ADMIN_CHAT_ID,
+      [isDocument ? 'document' : 'photo']: telegramFileId,
+      caption,
+      parse_mode: 'HTML',
+      reply_markup: baseApproveKeyboard,
+    });
+    if (retry.ok) return retry;
+    return callTelegramJson('sendMessage', {
+      chat_id: ADMIN_CHAT_ID,
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: baseApproveKeyboard,
+    });
   }
 
-  const dataUriMatch = (previewDataUrl || '').match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+  const cleanedDataUrl = (previewDataUrl || '').replace(/\s+/g, '');
+  const dataUriMatch = cleanedDataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
   if (dataUriMatch) {
-    const mimeType = `image/${dataUriMatch[1]}`;
+    const ext = dataUriMatch[1] === 'jpeg' || dataUriMatch[1] === 'jpg' ? 'jpg' : dataUriMatch[1];
+    const mimeType = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
     const buffer = Buffer.from(dataUriMatch[2], 'base64');
-    return sendTelegramPhotoBuffer({
+    const first = await sendTelegramPhotoBuffer({
       chatId: ADMIN_CHAT_ID,
       buffer,
-      filename: `receipt-${order.orderCode}.${dataUriMatch[1] === 'jpeg' ? 'jpg' : dataUriMatch[1]}`,
+      filename: `receipt-${order.orderCode}.${ext}`,
       mimeType,
       caption,
       replyMarkup,
     });
+    if (first.ok) return first;
+    // Retry without web_app button in case Mini App URL was rejected by Telegram
+    const retry = await sendTelegramPhotoBuffer({
+      chatId: ADMIN_CHAT_ID,
+      buffer,
+      filename: `receipt-${order.orderCode}.${ext}`,
+      mimeType,
+      caption,
+      replyMarkup: baseApproveKeyboard,
+    });
+    if (retry.ok) return retry;
+    // Final fallback: text message with approve/reject buttons so admin ALWAYS gets notified
+    return callTelegramJson('sendMessage', {
+      chat_id: ADMIN_CHAT_ID,
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: baseApproveKeyboard,
+    });
   }
 
-  return callTelegramJson('sendMessage', {
+  const msgFirst = await callTelegramJson('sendMessage', {
     chat_id: ADMIN_CHAT_ID,
     text: caption,
     parse_mode: 'HTML',
     reply_markup: replyMarkup,
+  });
+  if (msgFirst.ok) return msgFirst;
+  return callTelegramJson('sendMessage', {
+    chat_id: ADMIN_CHAT_ID,
+    text: caption,
+    parse_mode: 'HTML',
+    reply_markup: baseApproveKeyboard,
   });
 }
 
@@ -1596,7 +1662,7 @@ async function sendUserOrders(chatId: string, user: UserProfile, miniAppBaseUrl:
 
   const statusEmoji: Record<OrderStatus, string> = {
     awaiting_payment: '💳 Ожидает оплату',
-    pending_review: '⏳ На проверке',
+    pending_review: '⏳ В ожидании на проверку',
     completed: '✅ Выполнен',
     rejected: '❌ Отклонён',
     expired: '⌛ Истёк',
@@ -1609,7 +1675,7 @@ async function sendUserOrders(chatId: string, user: UserProfile, miniAppBaseUrl:
       : userOrders
           .map(
             (o) =>
-              `• <code>${escapeHtml(o.orderCode)}</code> — <b>${o.starsAmount.toLocaleString('ru-RU')} ⭐</b> (${o.payableUah.toFixed(2)} грн) → ${escapeHtml(o.recipientUsername)} · ${statusEmoji[o.status]}`,
+              `• <code>${escapeHtml(o.orderCode)}</code> — <b>${escapeHtml(getServerOrderItemLabel(o))}</b> (${o.payableUah.toFixed(2)} грн) → ${escapeHtml(o.recipientUsername)} · ${statusEmoji[o.status]}`,
           )
           .join('\n');
 
@@ -2114,14 +2180,33 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
   const hasPhoto = Array.isArray(photoArray) && photoArray.length > 0;
   const hasImageDoc = Boolean(msg?.document?.file_id && msg.document.mime_type?.startsWith('image/'));
   if (hasPhoto || hasImageDoc) {
-    if (!currentSess || currentSess.step !== 'await_receipt' || !currentSess.orderId) {
+    let targetOrderId =
+      currentSess && currentSess.step === 'await_receipt' && currentSess.orderId
+        ? currentSess.orderId
+        : '';
+
+    // Also allow submitting a receipt directly in bot chat for an active order created inside the Mini App
+    if (!targetOrderId) {
+      const latestUnpaid = Object.values(db.orders)
+        .filter(
+          (o) =>
+            o.status === 'awaiting_payment' &&
+            (o.userId === user.uid || o.buyerTelegramChatId === chatId),
+        )
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+      if (latestUnpaid) {
+        targetOrderId = latestUnpaid.id;
+      }
+    }
+
+    if (!targetOrderId) {
       await callTelegramJson('sendMessage', {
         chat_id: chatId,
         text: '📸 Чтобы отправить квитанцию, сначала создайте заказ через «⭐ Купить Stars» или в мини-аппе.',
       });
       return;
     }
-    const order = db.orders[currentSess.orderId];
+    const order = db.orders[targetOrderId];
     if (!order || order.status !== 'awaiting_payment') {
       botSessions.delete(chatId);
       return;
@@ -2162,7 +2247,7 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
     saveDatabase();
     botSessions.delete(chatId);
 
-    await forwardReceiptToAdminTelegram({
+    const fwdRes = await forwardReceiptToAdminTelegram({
       order,
       buyerLabel: `${username || firstName} (ID ${chatId})`,
       telegramFileId: fileId,
@@ -2174,10 +2259,13 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
       chat_id: chatId,
       parse_mode: 'HTML',
       text:
-        `✅ <b>Квитанция по заказу ${escapeHtml(order.orderCode)} принята!</b>\n\n` +
-        `Админ ${escapeHtml(db.settings.supportUsername)} проверит перевод <b>${order.payableUah.toFixed(2)} грн</b> и отправит <b>${order.starsAmount.toLocaleString('ru-RU')} ⭐</b> на ${escapeHtml(order.recipientUsername)}.`,
+        `⏳ <b>Квитанция по заказу ${escapeHtml(order.orderCode)} — в ожидании на проверку</b>\n\n` +
+        `Админ ${escapeHtml(db.settings.supportUsername)} проверит перевод <b>${order.payableUah.toFixed(2)} грн</b> и оформит <b>${escapeHtml(getServerOrderItemLabel(order))}</b> для ${escapeHtml(order.recipientUsername)}.`,
     });
-    recordBotActivity('receipt', `Чек из бота по ${order.orderCode} (${order.payableUah.toFixed(2)} грн)`);
+    recordBotActivity(
+      'receipt',
+      `Чек из бота по ${order.orderCode} (${order.payableUah.toFixed(2)} грн) · админ: ${fwdRes.ok ? 'доставлен' : fwdRes.description || 'ошибка'}`,
+    );
     return;
   }
 
@@ -2474,7 +2562,19 @@ async function startTelegramPolling(miniAppBaseUrl: string): Promise<{
 async function startServer() {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '5mb' }));
+
+  // Allow cross-origin Mini App frontends (e.g. Vercel) to talk cleanly to /api/*
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   const schedulerTimer = setInterval(() => {
     if (getBotToken()) {
@@ -2997,14 +3097,14 @@ async function startServer() {
     };
 
     const receiptHash = String(body.receiptHash || '').trim().toLowerCase();
-    const previewDataUrl = String(body.previewDataUrl || '').trim();
+    const previewDataUrl = String(body.previewDataUrl || '').replace(/\s+/g, '');
     if (!/^[a-f0-9]{64}$/.test(receiptHash)) {
       res.status(400).json({ error: 'Некорректная контрольная сумма файла чека.' });
       return;
     }
     if (
-      previewDataUrl.length > 200000 ||
-      !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(previewDataUrl)
+      previewDataUrl.length > 900000 ||
+      !/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(previewDataUrl)
     ) {
       res.status(400).json({ error: 'Некорректный формат или размер изображения квитанции.' });
       return;
@@ -3034,31 +3134,50 @@ async function startServer() {
     saveDatabase();
 
     const user = db.users[uid];
+    let forwardedToAdmin = false;
+    let adminForwardError = '';
+
     if (getBotToken()) {
-      await forwardReceiptToAdminTelegram({
-        order,
-        buyerLabel: user?.telegramUsername || user?.displayName || order.buyerEmail,
-        previewDataUrl,
-        miniAppBaseUrl: getMiniAppUrl(req),
-      });
+      try {
+        const fwdRes = await forwardReceiptToAdminTelegram({
+          order,
+          buyerLabel: user?.telegramUsername || user?.displayName || order.buyerEmail,
+          previewDataUrl,
+          miniAppBaseUrl: getMiniAppUrl(req),
+        });
+        forwardedToAdmin = Boolean(fwdRes.ok);
+        if (!fwdRes.ok) {
+          adminForwardError = fwdRes.description || 'Не удалось доставить фото чека в Telegram.';
+        }
+      } catch (err) {
+        adminForwardError = err instanceof Error ? err.message : 'Ошибка отправки в Telegram.';
+      }
 
       const buyerChat = order.buyerTelegramChatId || user?.telegramChatId || '';
       if (isValidChatId(buyerChat)) {
-        await callTelegramJson('sendMessage', {
-          chat_id: buyerChat,
-          parse_mode: 'HTML',
-          text:
-            `🧾 <b>Чек по заказу ${escapeHtml(order.orderCode)} принят!</b>\n\n` +
-            `Администратор проверит перевод <b>${order.payableUah.toFixed(2)} грн</b> и оформит <b>${escapeHtml(getServerOrderItemLabel(order))}</b> для ${escapeHtml(order.recipientUsername)}.`,
-        });
+        try {
+          await callTelegramJson('sendMessage', {
+            chat_id: buyerChat,
+            parse_mode: 'HTML',
+            text:
+              `⏳ <b>Чек по заказу ${escapeHtml(order.orderCode)} — в ожидании на проверку</b>\n\n` +
+              `Администратор проверит перевод <b>${order.payableUah.toFixed(2)} грн</b> и оформит <b>${escapeHtml(getServerOrderItemLabel(order))}</b> для ${escapeHtml(order.recipientUsername)}.`,
+          });
+        } catch {
+          // Non-blocking buyer notification
+        }
       }
+    } else {
+      adminForwardError = 'TELEGRAM_BOT_TOKEN не настроен на сервере.';
     }
 
     recordBotActivity(
       'receipt',
-      `Чек из мини-аппа по ${order.orderCode} (${order.payableUah.toFixed(2)} грн) передан админу`,
+      `Чек из мини-аппа по ${order.orderCode} (${order.payableUah.toFixed(2)} грн) · ${
+        forwardedToAdmin ? 'доставлен админу' : `в ожидании (${adminForwardError || 'очередь'})`
+      }`,
     );
-    res.json({ order });
+    res.json({ order, forwardedToAdmin, adminForwardError });
   });
 
   app.post('/api/shop/orders/:orderId/status', requireAuth, (req: AuthRequest, res: Response) => {

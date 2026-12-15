@@ -21,7 +21,7 @@ export const VALIDATION_LIMITS = {
   broadcastTitleMax: 100,
   broadcastBodyMax: 600,
   reasonMax: 240,
-  receiptPreviewMax: 160000,
+  receiptPreviewMax: 850000,
 } as const;
 
 export interface VolumeDiscountTier {
@@ -213,7 +213,7 @@ export type AppScreen =
 
 export const ORDER_STATUS_META: Record<OrderStatus, { label: string; tone: string }> = {
   awaiting_payment: { label: 'Ожидает оплату', tone: 'text-amber-300' },
-  pending_review: { label: 'На проверке чека', tone: 'text-sky-300' },
+  pending_review: { label: 'В ожидании на проверку', tone: 'text-amber-300' },
   completed: { label: 'Выполнен', tone: 'text-emerald-400' },
   rejected: { label: 'Отклонён', tone: 'text-rose-400' },
   expired: { label: 'Время истекло', tone: 'text-slate-400' },

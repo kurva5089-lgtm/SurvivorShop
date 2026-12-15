@@ -1,6 +1,7 @@
 import {
   DEFAULT_ADMIN_ECONOMICS,
   DEFAULT_SHOP_SETTINGS,
+  formatOrderItemSummary,
   type AdminEconomics,
   type BlacklistEntry,
   type BroadcastMessage,
@@ -79,8 +80,29 @@ const LOCAL_DEFAULT_CARDS: PaymentCard[] = [
   },
 ];
 
+const LOCAL_ORDERS_STORAGE_KEY = 'survivor_shop_local_orders_v1';
+
+function loadLocalFallbackOrders(): StarOrder[] {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_ORDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StarOrder[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalFallbackOrders(orders: StarOrder[]): void {
+  try {
+    window.localStorage.setItem(LOCAL_ORDERS_STORAGE_KEY, JSON.stringify(orders.slice(0, 50)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 let fallbackProfile: UserProfile | null = null;
-let fallbackOrders: StarOrder[] = [];
+let fallbackOrders: StarOrder[] = typeof window !== 'undefined' ? loadLocalFallbackOrders() : [];
 let fallbackTickets: SupportTicket[] = [];
 let fallbackSettings: ShopSettings = { ...DEFAULT_SHOP_SETTINGS };
 let fallbackCards: PaymentCard[] = [...LOCAL_DEFAULT_CARDS];
@@ -331,6 +353,7 @@ export async function createStarOrder(params: {
       updatedAt: now,
     };
     fallbackOrders = [order, ...fallbackOrders];
+    saveLocalFallbackOrders(fallbackOrders);
     return order;
   }
 
@@ -409,6 +432,7 @@ export async function createNftOrder(params: {
       updatedAt: now,
     };
     fallbackOrders = [order, ...fallbackOrders];
+    saveLocalFallbackOrders(fallbackOrders);
     return order;
   }
 
@@ -489,6 +513,7 @@ export async function createServiceOrder(params: {
       updatedAt: now,
     };
     fallbackOrders = [order, ...fallbackOrders];
+    saveLocalFallbackOrders(fallbackOrders);
     return order;
   }
 
@@ -509,14 +534,63 @@ export async function createServiceOrder(params: {
   return res.order;
 }
 
+export interface SubmitReceiptResult {
+  order: StarOrder;
+  forwardedToAdmin: boolean;
+  adminForwardError?: string;
+}
+
+async function tryServerlessReceiptForward(params: {
+  order: StarOrder;
+  receiptHash: string;
+  receiptNote: string;
+  previewDataUrl: string;
+  buyerLabel?: string;
+  buyerTelegramChatId?: string;
+}): Promise<{ forwardedToAdmin: boolean; adminForwardError?: string }> {
+  try {
+    const res = await fetch('/api/receipt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orderCode: params.order.orderCode,
+        itemSummary: formatOrderItemSummary(params.order),
+        recipientUsername: params.order.recipientUsername,
+        recipientMode: params.order.recipientMode,
+        serviceTargetUrl: params.order.serviceTargetUrl || '',
+        payableUah: params.order.payableUah,
+        bonusUsedUah: params.order.bonusUsedUah,
+        cardBank: params.order.cardBank,
+        buyerLabel: params.buyerLabel || params.order.buyerEmail,
+        buyerTelegramChatId: params.buyerTelegramChatId || params.order.buyerTelegramChatId || '',
+        receiptHash: params.receiptHash,
+        receiptNote: params.receiptNote,
+        previewDataUrl: params.previewDataUrl,
+      }),
+    });
+    if (!res.ok) {
+      return { forwardedToAdmin: false, adminForwardError: `HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as { forwardedToAdmin?: boolean; adminForwardError?: string };
+    return {
+      forwardedToAdmin: Boolean(data.forwardedToAdmin),
+      adminForwardError: data.adminForwardError,
+    };
+  } catch {
+    return { forwardedToAdmin: false, adminForwardError: 'Сервер проверки временно недоступен.' };
+  }
+}
+
 export async function submitOrderReceipt(params: {
   order: StarOrder;
   receiptHash: string;
   receiptFileName: string;
   receiptNote: string;
   previewDataUrl: string;
-}): Promise<StarOrder> {
-  if (isBackendOfflineMode()) {
+  buyerLabel?: string;
+  buyerTelegramChatId?: string;
+}): Promise<SubmitReceiptResult> {
+  const buildLocalPending = (): StarOrder => {
     const updated: StarOrder = {
       ...params.order,
       status: 'pending_review',
@@ -525,12 +599,37 @@ export async function submitOrderReceipt(params: {
       receiptNote: params.receiptNote,
       updatedAt: Date.now(),
     };
-    fallbackOrders = fallbackOrders.map((o) => (o.id === updated.id ? updated : o));
+    const exists = fallbackOrders.some((o) => o.id === updated.id);
+    fallbackOrders = exists
+      ? fallbackOrders.map((o) => (o.id === updated.id ? updated : o))
+      : [updated, ...fallbackOrders];
+    saveLocalFallbackOrders(fallbackOrders);
     return updated;
+  };
+
+  if (isBackendOfflineMode()) {
+    const updated = buildLocalPending();
+    const fwd = await tryServerlessReceiptForward({
+      order: updated,
+      receiptHash: params.receiptHash,
+      receiptNote: params.receiptNote,
+      previewDataUrl: params.previewDataUrl,
+      buyerLabel: params.buyerLabel,
+      buyerTelegramChatId: params.buyerTelegramChatId,
+    });
+    return {
+      order: updated,
+      forwardedToAdmin: fwd.forwardedToAdmin,
+      adminForwardError: fwd.adminForwardError,
+    };
   }
-  const res = await apiRequest<{ order: StarOrder }>(
-    `/api/shop/orders/${encodeURIComponent(params.order.id)}/receipt`,
-    {
+
+  try {
+    const res = await apiRequest<{
+      order: StarOrder;
+      forwardedToAdmin?: boolean;
+      adminForwardError?: string;
+    }>(`/api/shop/orders/${encodeURIComponent(params.order.id)}/receipt`, {
       method: 'POST',
       body: {
         receiptHash: params.receiptHash,
@@ -539,9 +638,31 @@ export async function submitOrderReceipt(params: {
         previewDataUrl: params.previewDataUrl,
       },
       requireToken: true,
-    },
-  );
-  return res.order;
+    });
+    return {
+      order: res.order,
+      forwardedToAdmin: res.forwardedToAdmin ?? true,
+      adminForwardError: res.adminForwardError,
+    };
+  } catch (err) {
+    if (err instanceof ApiUnavailableError) {
+      const updated = buildLocalPending();
+      const fwd = await tryServerlessReceiptForward({
+        order: updated,
+        receiptHash: params.receiptHash,
+        receiptNote: params.receiptNote,
+        previewDataUrl: params.previewDataUrl,
+        buyerLabel: params.buyerLabel,
+        buyerTelegramChatId: params.buyerTelegramChatId,
+      });
+      return {
+        order: updated,
+        forwardedToAdmin: fwd.forwardedToAdmin,
+        adminForwardError: fwd.adminForwardError,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function markOrderExpiredOrCancelled(
@@ -552,6 +673,7 @@ export async function markOrderExpiredOrCancelled(
     fallbackOrders = fallbackOrders.map((o) =>
       o.id === orderId ? { ...o, status, updatedAt: Date.now() } : o,
     );
+    saveLocalFallbackOrders(fallbackOrders);
     return;
   }
   await apiRequest(`/api/shop/orders/${encodeURIComponent(orderId)}/status`, {

@@ -471,7 +471,16 @@ function SurvivorShopApp() {
                 buyerTelegramUsername={profile?.telegramUsername}
                 buyerTelegramChatId={profile?.telegramChatId || tgHintChatId}
                 onBack={() => setScreen('orders')}
-                onOrderUpdated={refreshAll}
+                onOrderUpdated={async (updatedOrder) => {
+                  if (updatedOrder) {
+                    setOrders((prev) =>
+                      prev.some((o) => o.id === updatedOrder.id)
+                        ? prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o))
+                        : [updatedOrder, ...prev],
+                    );
+                  }
+                  await refreshAll();
+                }}
               />
             )}
 

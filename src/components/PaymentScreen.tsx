@@ -7,6 +7,8 @@ import {
   Clock,
   Copy,
   FileImage,
+  RefreshCw,
+  Send,
   ShieldCheck,
   Upload,
 } from 'lucide-react';
@@ -32,7 +34,7 @@ interface PaymentScreenProps {
   buyerTelegramUsername?: string;
   buyerTelegramChatId?: string;
   onBack: () => void;
-  onOrderUpdated: () => Promise<void>;
+  onOrderUpdated: (updatedOrder?: StarOrder) => Promise<void>;
 }
 
 export function PaymentScreen({
@@ -51,6 +53,9 @@ export function PaymentScreen({
   const [receiptNote, setReceiptNote] = useState<string>('');
   const [processingFile, setProcessingFile] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [checkingStatus, setCheckingStatus] = useState<boolean>(false);
+  const [checkNotice, setCheckNotice] = useState<string>('');
+  const [forwardedToAdmin, setForwardedToAdmin] = useState<boolean | null>(null);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const expiredTriggeredRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -86,12 +91,16 @@ export function PaymentScreen({
   const handleFilePick = async (file: File | null) => {
     setErrorMsg('');
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    const looksLikeImage =
+      file.type.startsWith('image/') ||
+      file.type === '' ||
+      /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name);
+    if (!looksLikeImage) {
       setErrorMsg('Загрузите изображение квитанции в формате PNG, JPG или WEBP.');
       return;
     }
-    if (file.size > 12 * 1024 * 1024) {
-      setErrorMsg('Максимальный размер исходного скриншота — 12 МБ.');
+    if (file.size > 15 * 1024 * 1024) {
+      setErrorMsg('Максимальный размер исходного скриншота — 15 МБ.');
       return;
     }
 
@@ -114,7 +123,7 @@ export function PaymentScreen({
   const handleSubmitReceipt = async () => {
     setErrorMsg('');
     if (!receiptFile || !receiptHash || !previewDataUrl) {
-      setErrorMsg('Прикрепите скриншот чека из банковского приложения.');
+      setErrorMsg('Сначала прикрепите скриншот чека из банковского приложения.');
       return;
     }
     if (isExpired) {
@@ -124,20 +133,37 @@ export function PaymentScreen({
 
     setSubmitting(true);
     try {
-      await submitOrderReceipt({
+      const result = await submitOrderReceipt({
         order,
         receiptHash,
-        receiptFileName: receiptFile.name,
+        receiptFileName: receiptFile.name || 'receipt.jpg',
         receiptNote,
         previewDataUrl,
+        buyerLabel: buyerTelegramUsername || order.buyerEmail,
+        buyerTelegramChatId: buyerTelegramChatId || order.buyerTelegramChatId,
       });
+      setForwardedToAdmin(result.forwardedToAdmin);
+      setCheckNotice('');
       triggerHaptic('success');
-      await onOrderUpdated();
+      await onOrderUpdated(result.order);
     } catch (err) {
       triggerHaptic('error');
       setErrorMsg(err instanceof Error ? err.message : 'Не удалось отправить чек.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleRefreshStatus = async () => {
+    setCheckingStatus(true);
+    setCheckNotice('');
+    try {
+      await onOrderUpdated();
+      if (order.status === 'pending_review') {
+        setCheckNotice('Статус не изменился — квитанция всё ещё в ожидании на проверку администратором.');
+      }
+    } finally {
+      setCheckingStatus(false);
     }
   };
 
@@ -154,6 +180,9 @@ export function PaymentScreen({
   };
 
   const statusMeta = ORDER_STATUS_META[order.status];
+  const adminPrefillText = encodeURIComponent(
+    `Здравствуйте! Квитанция по заказу ${order.orderCode} (${formatOrderItemSummary(order)}, ${order.payableUah.toFixed(2)} грн) для ${order.recipientUsername} — в ожидании на проверку.`,
+  );
 
   return (
     <div className="space-y-6 pb-8">
@@ -178,24 +207,26 @@ export function PaymentScreen({
       {order.status !== 'awaiting_payment' ? (
         <div className="bg-[#121824] border border-white/8 rounded-2xl p-6 sm:p-8 max-w-2xl space-y-5">
           <div className="flex items-start gap-3">
-            <CheckCircle2
-              className={`w-6 h-6 shrink-0 mt-0.5 ${
-                order.status === 'completed'
-                  ? 'text-emerald-400'
-                  : order.status === 'pending_review'
-                    ? 'text-sky-400'
-                    : 'text-slate-400'
-              }`}
-            />
+            {order.status === 'pending_review' ? (
+              <Clock className="w-6 h-6 shrink-0 mt-0.5 text-amber-300" />
+            ) : (
+              <CheckCircle2
+                className={`w-6 h-6 shrink-0 mt-0.5 ${
+                  order.status === 'completed' ? 'text-emerald-400' : 'text-slate-400'
+                }`}
+              />
+            )}
             <div className="space-y-1">
-              <h1 className="text-xl font-bold text-white">{statusMeta.label}</h1>
+              <h1 className="text-xl font-bold text-white">
+                {order.status === 'pending_review' ? 'В ожидании на проверку' : statusMeta.label}
+              </h1>
               <p className="text-sm text-slate-300 leading-relaxed">
                 {order.status === 'pending_review' &&
                   (order.itemType === 'nft'
-                    ? 'Чек принят. Администратор сверит поступление в банковском приложении и свяжется с вами для выбора модели NFT.'
+                    ? 'Квитанция загружена и находится в ожидании на проверку. Как только администратор сверит поступление, с вами свяжутся для выбора модели NFT.'
                     : order.itemType === 'service'
-                      ? 'Чек принят. Администратор сверит поступление в банковском приложении и приступит к выполнению услуги.'
-                      : 'Чек принят. Администратор сверит поступление в банковском приложении и отправит Stars на ваш Telegram.')}
+                      ? 'Квитанция загружена и находится в ожидании на проверку. Как только администратор сверит поступление, мы сразу приступим к выполнению услуги.'
+                      : 'Квитанция загружена и находится в ожидании на проверку. Как только администратор сверит поступление в банке, Stars будут отправлены на ваш Telegram.')}
                 {order.status === 'completed' &&
                   `${formatOrderItemSummary(order)} успешно оформлено для получателя ${order.recipientUsername}.`}
                 {order.status === 'rejected' &&
@@ -206,6 +237,24 @@ export function PaymentScreen({
               </p>
             </div>
           </div>
+
+          {order.status === 'pending_review' && previewDataUrl && (
+            <div className="p-3 rounded-xl bg-[#0B0F17] border border-white/8 flex items-center gap-3">
+              <img
+                src={previewDataUrl}
+                alt="Загруженная квитанция"
+                className="w-14 h-14 rounded-lg object-cover border border-white/10 shrink-0"
+              />
+              <div className="min-w-0 text-xs space-y-0.5">
+                <p className="text-amber-300 font-semibold">Статус: В ожидании на проверку</p>
+                <p className="text-slate-400 truncate">
+                  {forwardedToAdmin === true
+                    ? 'Скриншот чека передан администратору в Telegram.'
+                    : 'Чек сохранён и ожидает проверки администратором.'}
+                </p>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pt-4 border-t border-white/8 text-sm">
             <div>
@@ -229,18 +278,48 @@ export function PaymentScreen({
           </div>
 
           {order.status === 'pending_review' && (
-            <div className="pt-4 border-t border-white/8 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
-              <span>
-                Квитанция передана администратору в Telegram. Запустите бота, чтобы получить мгновенное уведомление о выполнении заказа.
-              </span>
-              <a
-                href="https://t.me/SurvivorShop_bot"
-                target="_blank"
-                rel="noreferrer"
-                className="h-9 px-3.5 rounded-lg bg-white/8 hover:bg-white/15 text-white font-medium inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-colors"
-              >
-                @SurvivorShop_bot →
-              </a>
+            <div className="pt-4 border-t border-white/8 space-y-3">
+              {checkNotice && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-200 text-xs flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-amber-300 shrink-0" />
+                  <span>{checkNotice}</span>
+                </div>
+              )}
+
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {forwardedToAdmin === false
+                  ? 'Квитанция находится в ожидании на проверку. Чтобы ускорить сверку, вы также можете отправить скриншот чека администратору @SurvivorKlan или в бота @SurvivorShop_bot.'
+                  : 'Квитанция в ожидании на проверку. Если проверка задерживается, нажмите «Проверить статус» или продублируйте чек администратору в Telegram.'}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={checkingStatus}
+                  onClick={() => void handleRefreshStatus()}
+                  className="h-9 px-3.5 rounded-lg bg-[#F5B731] hover:bg-[#E5A520] text-[#0B0F17] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingStatus ? 'animate-spin' : ''}`} />
+                  {checkingStatus ? 'Проверяем...' : 'Проверить статус'}
+                </button>
+                <a
+                  href={`https://t.me/SurvivorKlan?text=${adminPrefillText}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="h-9 px-3.5 rounded-lg bg-white/8 hover:bg-white/15 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                >
+                  <Send className="w-3.5 h-3.5 text-[#F5B731]" />
+                  Отправить чек @SurvivorKlan
+                </a>
+                <a
+                  href="https://t.me/SurvivorShop_bot"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="h-9 px-3.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-200 text-xs font-medium inline-flex items-center justify-center whitespace-nowrap transition-colors"
+                >
+                  @SurvivorShop_bot →
+                </a>
+              </div>
             </div>
           )}
         </div>
@@ -402,8 +481,12 @@ export function PaymentScreen({
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/png,image/jpeg,image/webp"
-              onChange={(e) => void handleFilePick(e.target.files?.[0] || null)}
+              accept="image/*"
+              onChange={(e) => {
+                const picked = e.target.files?.[0] || null;
+                void handleFilePick(picked);
+                e.currentTarget.value = '';
+              }}
               className="hidden"
             />
 
@@ -470,9 +553,13 @@ export function PaymentScreen({
             <div className="flex flex-col sm:flex-row gap-3">
               <button
                 type="button"
-                disabled={submitting || processingFile || !previewDataUrl}
+                disabled={submitting || processingFile}
                 onClick={handleSubmitReceipt}
-                className="flex-1 h-12 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] disabled:opacity-45 text-[#0B0F17] font-semibold text-sm inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className={`flex-1 h-12 rounded-xl font-semibold text-sm inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                  previewDataUrl
+                    ? 'bg-[#F5B731] hover:bg-[#E5A520] text-[#0B0F17]'
+                    : 'bg-[#F5B731]/60 hover:bg-[#F5B731]/75 text-[#0B0F17]'
+                } disabled:opacity-45`}
               >
                 {submitting ? 'Отправляем на проверку...' : 'Я оплатил — отправить чек'}
               </button>

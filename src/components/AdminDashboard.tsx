@@ -765,7 +765,7 @@ export function AdminDashboard({
                         : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    На проверке ({pendingOrdersCount})
+                    В ожидании на проверку ({pendingOrdersCount})
                   </button>
                   <button
                     type="button"
@@ -1228,7 +1228,7 @@ export function AdminDashboard({
                                 ? 'Подтверждён'
                                 : ord.status === 'rejected'
                                   ? 'Отклонён'
-                                  : 'На проверке'}
+                                  : 'В ожидании на проверку'}
                             </span>
                           </div>
                         ))}
