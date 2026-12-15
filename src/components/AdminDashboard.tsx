@@ -45,6 +45,7 @@ import {
   addBlacklistEntry,
   adminApproveOrder,
   adminRejectOrder,
+  adminResendReceiptToBot,
   createBroadcast,
   deleteBroadcast,
   deletePaymentCard,
@@ -340,6 +341,19 @@ export function AdminDashboard({
       await Promise.all([loadAdminData(), onRefreshGlobal()]);
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Ошибка отклонения заказа.');
+    } finally {
+      setProcessingOrder(false);
+    }
+  };
+
+  const handleResendToBot = async () => {
+    if (!selectedOrder) return;
+    setProcessingOrder(true);
+    try {
+      await adminResendReceiptToBot(selectedOrder.id);
+      flash('ok', `Квитанция ${selectedOrder.orderCode} отправлена админу в чат @SurvivorShop_bot.`);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Не удалось отправить квитанцию в бот.');
     } finally {
       setProcessingOrder(false);
     }
@@ -974,6 +988,15 @@ export function AdminDashboard({
                               Отклонить
                             </button>
                           </div>
+                          <button
+                            type="button"
+                            disabled={processingOrder}
+                            onClick={handleResendToBot}
+                            className="w-full h-10 rounded-xl bg-white/6 hover:bg-white/12 border border-white/10 text-slate-200 text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                          >
+                            <Send className="w-3.5 h-3.5 text-[#F5B731]" />
+                            Отправить квитанцию в чат бота админу
+                          </button>
                         </div>
                       )}
                     </>

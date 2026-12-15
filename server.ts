@@ -4,25 +4,37 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import { NFT_CATALOG_BY_ID } from './src/lib/nftCatalog';
 import { SERVICES_CATALOG_BY_ID } from './src/lib/servicesCatalog';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const IS_VERCEL = Boolean(process.env.VERCEL);
 const PORT = Number(process.env.PORT) || 3000;
 const BANNER_FILENAME = 'bot_welcome_banner_1797282444820.jpg';
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = IS_VERCEL ? '/tmp/survivor-shop-data' : path.resolve(__dirname, 'data');
 const DB_FILE = path.resolve(DATA_DIR, 'shop-db.json');
 
 const BOT_USERNAME = (process.env.TELEGRAM_BOT_USERNAME || 'SurvivorShop_bot').replace(/^@/, '');
 const ADMIN_CHAT_ID = (process.env.TELEGRAM_ADMIN_CHAT_ID || '8436287757').trim();
+const ENV_RECEIPTS_CHAT_ID = (process.env.TELEGRAM_RECEIPTS_CHAT_ID || '').trim();
 const ADMIN_USERNAME = process.env.TELEGRAM_ADMIN_USERNAME || '@SurvivorKlan';
 
-// Signing keys: read process.env with secure in-memory randomBytes fallback (never written to disk)
-const SESSION_SECRET =
-  (process.env.SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+// Deterministic signing key across serverless containers when SESSION_SECRET or TELEGRAM_BOT_TOKEN is configured
+const SESSION_SECRET = (() => {
+  const explicit = (process.env.SESSION_SECRET || '').trim();
+  if (explicit) return explicit;
+  const botTok = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (botTok) {
+    return crypto.createHmac('sha256', botTok).update('survivor-shop-session-v1').digest('hex');
+  }
+  if (IS_VERCEL) {
+    const projectSeed = process.env.VERCEL_PROJECT_ID || process.env.VERCEL_URL || 'survivor-shop-vercel';
+    return crypto.createHmac('sha256', projectSeed).update('survivor-shop-session-v1').digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+})();
 const FALLBACK_WEBHOOK_SECRET = crypto.randomBytes(24).toString('hex');
 
 const DEFAULT_STAR_PACKAGES = [50, 100, 250, 500, 1000, 5000] as const;
@@ -388,6 +400,7 @@ interface ShopDatabase {
   tickets: SupportTicket[];
   adminPasscodeHash: string;
   publicMiniAppUrl: string;
+  adminReceiptsChatId: string;
   autoReminder: AutoReminderState;
 }
 
@@ -453,6 +466,7 @@ function createDefaultDb(): ShopDatabase {
     tickets: [],
     adminPasscodeHash: '',
     publicMiniAppUrl: '',
+    adminReceiptsChatId: '',
     autoReminder: {
       enabled: true,
       inactivityDays: 3,
@@ -488,7 +502,232 @@ function loadDatabase(): ShopDatabase {
 
 const db: ShopDatabase = loadDatabase();
 
+// ---- SHARED CLOUD PERSISTENCE (Turso libSQL 5 GB Free Tier) ----
+// When configured on Vercel via TURSO_DATABASE_URL + TURSO_AUTH_TOKEN,
+// all Telegram accounts, devices, and serverless containers share one persistent database & receipt store.
+const CLOUD_CORE_KEY = 'survivor_shop:core_v1';
+const CLOUD_RECEIPT_PREFIX = 'survivor_shop:receipt:';
+let dbDirty = false;
+const dirtyReceiptIds = new Set<string>();
+let tursoSchemaReady = false;
+
+interface TursoArg {
+  type: 'text' | 'integer';
+  value: string;
+}
+
+interface TursoStatement {
+  sql: string;
+  args?: TursoArg[];
+}
+
+interface TursoPipelineResponse {
+  results?: Array<{
+    type?: 'ok' | 'error';
+    response?: {
+      type?: string;
+      result?: {
+        rows?: Array<Array<{ type?: string; value?: string | null }>>;
+      };
+    };
+    error?: { message?: string };
+  }>;
+}
+
+function getTursoConfig(): { pipelineUrl: string; token: string } | null {
+  const rawUrl = (process.env.TURSO_DATABASE_URL || process.env.LIBSQL_URL || '').trim();
+  const token = (process.env.TURSO_AUTH_TOKEN || process.env.LIBSQL_AUTH_TOKEN || '').trim();
+  if (!rawUrl || !token) return null;
+  try {
+    const normalized = rawUrl.replace(/^libsql:\/\//i, 'https://').replace(/\/+$/, '');
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'https:') return null;
+    return {
+      pipelineUrl: `${parsed.origin}/v2/pipeline`,
+      token,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getCloudStorageProvider(): 'turso' | 'local' {
+  return getTursoConfig() ? 'turso' : 'local';
+}
+
+function isCloudStorageConfigured(): boolean {
+  return getCloudStorageProvider() === 'turso';
+}
+
+async function tursoPipeline(statements: TursoStatement[]): Promise<TursoPipelineResponse | null> {
+  const cfg = getTursoConfig();
+  if (!cfg) return null;
+  try {
+    const res = await fetch(cfg.pipelineUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        requests: [
+          ...statements.map((stmt) => ({ type: 'execute', stmt })),
+          { type: 'close' },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      console.error(`Turso HTTP error ${res.status}`);
+      return null;
+    }
+    return (await res.json()) as TursoPipelineResponse;
+  } catch (err) {
+    console.error('Turso request failed:', err);
+    return null;
+  }
+}
+
+const TURSO_CREATE_TABLE_SQL =
+  'CREATE TABLE IF NOT EXISTS shop_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)';
+const TURSO_SELECT_SQL = 'SELECT value FROM shop_kv WHERE key = ? LIMIT 1';
+const TURSO_UPSERT_SQL =
+  'INSERT INTO shop_kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at';
+
+async function tursoGetKey(key: string): Promise<string | null> {
+  const stmts: TursoStatement[] = [];
+  if (!tursoSchemaReady) {
+    stmts.push({ sql: TURSO_CREATE_TABLE_SQL });
+  }
+  const selectIdx = stmts.length;
+  stmts.push({
+    sql: TURSO_SELECT_SQL,
+    args: [{ type: 'text', value: key }],
+  });
+
+  const payload = await tursoPipeline(stmts);
+  if (!payload?.results) return null;
+
+  if (!tursoSchemaReady && payload.results[0]?.type === 'ok') {
+    tursoSchemaReady = true;
+  }
+
+  const selectRes = payload.results[selectIdx];
+  if (selectRes?.type !== 'ok') return null;
+  const cell = selectRes.response?.result?.rows?.[0]?.[0];
+  return typeof cell?.value === 'string' ? cell.value : null;
+}
+
+async function tursoSetEntries(entries: Array<{ key: string; value: string }>): Promise<boolean> {
+  if (entries.length === 0) return true;
+  const nowStr = String(Date.now());
+  const stmts: TursoStatement[] = [];
+  if (!tursoSchemaReady) {
+    stmts.push({ sql: TURSO_CREATE_TABLE_SQL });
+  }
+  for (const entry of entries) {
+    stmts.push({
+      sql: TURSO_UPSERT_SQL,
+      args: [
+        { type: 'text', value: entry.key },
+        { type: 'text', value: entry.value },
+        { type: 'integer', value: nowStr },
+      ],
+    });
+  }
+  const payload = await tursoPipeline(stmts);
+  if (!payload?.results) return false;
+  if (!tursoSchemaReady && payload.results[0]?.type === 'ok') {
+    tursoSchemaReady = true;
+  }
+  return payload.results.every((r) => r.type === 'ok');
+}
+
+async function hydrateDbFromCloud(): Promise<void> {
+  if (!isCloudStorageConfigured()) return;
+  try {
+    const raw = await tursoGetKey(CLOUD_CORE_KEY);
+    if (typeof raw !== 'string' || !raw.startsWith('{')) return;
+    const parsed = JSON.parse(raw) as Partial<ShopDatabase>;
+    const defaults = createDefaultDb();
+    const preservedReceipts = db.receipts;
+    Object.assign(db, {
+      ...defaults,
+      ...parsed,
+      settings: { ...defaults.settings, ...(parsed.settings || {}) },
+      economics: { ...defaults.economics, ...(parsed.economics || {}) },
+      autoReminder: { ...defaults.autoReminder, ...(parsed.autoReminder || {}) },
+      users: parsed.users || {},
+      orders: parsed.orders || {},
+      fingerprints: parsed.fingerprints || {},
+      referralEarnings: parsed.referralEarnings || [],
+      blacklist: parsed.blacklist || [],
+      broadcasts: parsed.broadcasts || defaults.broadcasts,
+      tickets: parsed.tickets || [],
+      cards: Array.isArray(parsed.cards) && parsed.cards.length > 0 ? parsed.cards : defaults.cards,
+      receipts: preservedReceipts,
+    });
+  } catch (err) {
+    console.error('Turso DB hydrate failed:', err);
+  }
+}
+
+async function fetchReceiptFromCloud(orderId: string): Promise<OrderReceipt | null> {
+  const cached = db.receipts[orderId];
+  const expectedHash = db.orders[orderId]?.receiptHash;
+  if (cached && (!expectedHash || cached.receiptHash === expectedHash)) {
+    return cached;
+  }
+  if (!isCloudStorageConfigured()) return cached || null;
+  try {
+    const raw = await tursoGetKey(`${CLOUD_RECEIPT_PREFIX}${orderId}`);
+    if (typeof raw !== 'string' || !raw.startsWith('{')) return cached || null;
+    const parsed = JSON.parse(raw) as OrderReceipt;
+    db.receipts[orderId] = parsed;
+    return parsed;
+  } catch {
+    return cached || null;
+  }
+}
+
+function markReceiptDirty(orderId: string): void {
+  dirtyReceiptIds.add(orderId);
+  dbDirty = true;
+}
+
+async function flushDbToCloud(): Promise<void> {
+  if (!isCloudStorageConfigured()) {
+    dbDirty = false;
+    dirtyReceiptIds.clear();
+    return;
+  }
+
+  const shouldWriteCore = dbDirty;
+  const receiptIds = Array.from(dirtyReceiptIds);
+  dbDirty = false;
+  dirtyReceiptIds.clear();
+
+  if (!shouldWriteCore && receiptIds.length === 0) return;
+
+  const entries: Array<{ key: string; value: string }> = [];
+  if (shouldWriteCore) {
+    const { receipts: _omitReceipts, ...coreDb } = db;
+    void _omitReceipts;
+    entries.push({ key: CLOUD_CORE_KEY, value: JSON.stringify(coreDb) });
+  }
+  for (const orderId of receiptIds) {
+    const receipt = db.receipts[orderId];
+    if (receipt) {
+      entries.push({
+        key: `${CLOUD_RECEIPT_PREFIX}${orderId}`,
+        value: JSON.stringify(receipt),
+      });
+    }
+  }
+  await tursoSetEntries(entries);
+}
+
 function saveDatabase(): void {
+  dbDirty = true;
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -511,6 +750,57 @@ function escapeHtml(text: string): string {
 
 function isValidChatId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9]{5,20}$/.test(value.trim());
+}
+
+function isValidTargetChatId(value: unknown): value is string {
+  return typeof value === 'string' && /^-?[0-9]{5,20}$/.test(value.trim());
+}
+
+function getExtraReceiptsChatId(): string {
+  const fromDb = (db.adminReceiptsChatId || '').trim();
+  if (isValidTargetChatId(fromDb) && fromDb !== ADMIN_CHAT_ID) return fromDb;
+  if (isValidTargetChatId(ENV_RECEIPTS_CHAT_ID) && ENV_RECEIPTS_CHAT_ID !== ADMIN_CHAT_ID) {
+    return ENV_RECEIPTS_CHAT_ID;
+  }
+  return '';
+}
+
+function getReceiptsTargetChatIds(): string[] {
+  const targets: string[] = [];
+  if (isValidTargetChatId(ADMIN_CHAT_ID)) targets.push(ADMIN_CHAT_ID);
+  const extra = getExtraReceiptsChatId();
+  if (extra && !targets.includes(extra)) targets.push(extra);
+  return targets;
+}
+
+let vercelWebhookEnsuredUrl = '';
+
+async function ensureVercelWebhookIfNeeded(req?: Request): Promise<void> {
+  if (!IS_VERCEL || !getBotToken() || !req) return;
+  const baseUrl = getAppBaseUrl(req);
+  if (!baseUrl.startsWith('https://')) return;
+  const expectedWebhookUrl = `${baseUrl}/api/telegram/webhook`;
+  if (vercelWebhookEnsuredUrl === expectedWebhookUrl) return;
+  try {
+    const info = await callTelegramJson('getWebhookInfo', {});
+    const currentUrl = String((info.result as { url?: string } | undefined)?.url || '');
+    if (currentUrl !== expectedWebhookUrl) {
+      const setRes = await callTelegramJson('setWebhook', {
+        url: expectedWebhookUrl,
+        secret_token: getWebhookSecret(),
+        allowed_updates: ['message', 'callback_query'],
+      });
+      if (setRes.ok) {
+        botTransportMode = 'webhook';
+        await configureBotCommandsAndMiniAppMenu(getMiniAppUrl(req));
+      }
+    } else {
+      botTransportMode = 'webhook';
+    }
+    vercelWebhookEnsuredUrl = expectedWebhookUrl;
+  } catch {
+    // Non-blocking best-effort webhook sync on Vercel
+  }
 }
 
 function normalizeTgUsername(raw: string): string {
@@ -1023,7 +1313,7 @@ function getPersistentReplyKeyboard(chatId: string): Record<string, unknown> {
     [{ text: '📦 Мои заказы' }, { text: '💬 Поддержка' }],
   ];
   if (chatId === ADMIN_CHAT_ID) {
-    rows.push([{ text: '🛡 Админ-меню' }]);
+    rows.push([{ text: '📋 Квитанции на проверку' }, { text: '🛡 Админ-меню' }]);
   }
   return {
     keyboard: rows,
@@ -1212,6 +1502,99 @@ async function resolveOrderRejection(params: {
   return { ok: true, order, buyerNotified };
 }
 
+async function sendReceiptCardToChat(params: {
+  targetChatId: string;
+  caption: string;
+  orderCode: string;
+  replyMarkup: Record<string, unknown>;
+  baseApproveKeyboard: Record<string, unknown>;
+  previewDataUrl?: string;
+  telegramFileId?: string;
+  isDocument?: boolean;
+}): Promise<TelegramApiResult> {
+  const {
+    targetChatId,
+    caption,
+    orderCode,
+    replyMarkup,
+    baseApproveKeyboard,
+    previewDataUrl,
+    telegramFileId,
+    isDocument,
+  } = params;
+
+  if (telegramFileId) {
+    const first = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
+      chat_id: targetChatId,
+      [isDocument ? 'document' : 'photo']: telegramFileId,
+      caption,
+      parse_mode: 'HTML',
+      reply_markup: replyMarkup,
+    });
+    if (first.ok) return first;
+    const retry = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
+      chat_id: targetChatId,
+      [isDocument ? 'document' : 'photo']: telegramFileId,
+      caption,
+      parse_mode: 'HTML',
+      reply_markup: baseApproveKeyboard,
+    });
+    if (retry.ok) return retry;
+    return callTelegramJson('sendMessage', {
+      chat_id: targetChatId,
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: baseApproveKeyboard,
+    });
+  }
+
+  const cleanedDataUrl = (previewDataUrl || '').replace(/\s+/g, '');
+  const dataUriMatch = cleanedDataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+  if (dataUriMatch) {
+    const ext = dataUriMatch[1] === 'jpeg' || dataUriMatch[1] === 'jpg' ? 'jpg' : dataUriMatch[1];
+    const mimeType = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
+    const buffer = Buffer.from(dataUriMatch[2], 'base64');
+    const first = await sendTelegramPhotoBuffer({
+      chatId: targetChatId,
+      buffer,
+      filename: `receipt-${orderCode}.${ext}`,
+      mimeType,
+      caption,
+      replyMarkup,
+    });
+    if (first.ok) return first;
+    const retry = await sendTelegramPhotoBuffer({
+      chatId: targetChatId,
+      buffer,
+      filename: `receipt-${orderCode}.${ext}`,
+      mimeType,
+      caption,
+      replyMarkup: baseApproveKeyboard,
+    });
+    if (retry.ok) return retry;
+    return callTelegramJson('sendMessage', {
+      chat_id: targetChatId,
+      text: caption,
+      parse_mode: 'HTML',
+      reply_markup: baseApproveKeyboard,
+    });
+  }
+
+  const msgFirst = await callTelegramJson('sendMessage', {
+    chat_id: targetChatId,
+    text: caption,
+    parse_mode: 'HTML',
+    reply_markup: replyMarkup,
+  });
+  if (msgFirst.ok) return msgFirst;
+  return callTelegramJson('sendMessage', {
+    chat_id: targetChatId,
+    text: caption,
+    parse_mode: 'HTML',
+    reply_markup: baseApproveKeyboard,
+  });
+}
+
 async function forwardReceiptToAdminTelegram(params: {
   order: StarOrder;
   buyerLabel: string;
@@ -1219,10 +1602,24 @@ async function forwardReceiptToAdminTelegram(params: {
   telegramFileId?: string;
   isDocument?: boolean;
   miniAppBaseUrl: string;
+  overrideTargetChatId?: string;
 }): Promise<TelegramApiResult> {
-  const { order, buyerLabel, previewDataUrl, telegramFileId, isDocument, miniAppBaseUrl } = params;
+  const {
+    order,
+    buyerLabel,
+    previewDataUrl,
+    telegramFileId,
+    isDocument,
+    miniAppBaseUrl,
+    overrideTargetChatId,
+  } = params;
   const modeLabel = order.recipientMode === 'gift' ? 'В подарок 🎁' : 'Себе';
   const sourceLabel = order.source === 'bot' ? 'ИЗ БОТА' : 'ИЗ МИНИ-АППА';
+  const buyerProfile = db.users[order.userId];
+  const buyerChatId = order.buyerTelegramChatId || buyerProfile?.telegramChatId || '';
+  const buyerContact = isValidChatId(buyerChatId)
+    ? `<a href="tg://user?id=${escapeHtml(buyerChatId)}">${escapeHtml(buyerLabel)}</a> (ID <code>${escapeHtml(buyerChatId)}</code>)`
+    : escapeHtml(buyerLabel);
 
   const caption =
     `🧾 <b>Новая квитанция (${sourceLabel}) на проверку</b>\n\n` +
@@ -1232,11 +1629,11 @@ async function forwardReceiptToAdminTelegram(params: {
     (order.serviceTargetUrl ? `• <b>Цель/ссылка:</b> ${escapeHtml(order.serviceTargetUrl)}\n` : '') +
     `• <b>Точная сумма:</b> <b>${order.payableUah.toFixed(2)} грн</b>` +
     (order.bonusUsedUah > 0 ? ` (+ ${order.bonusUsedUah.toFixed(2)} грн бонусами)` : '') +
-    `\n• <b>Банк:</b> ${escapeHtml(order.cardBank)}\n` +
-    `• <b>Покупатель:</b> ${escapeHtml(buyerLabel)}\n` +
+    `\n• <b>Банк / карта:</b> ${escapeHtml(order.cardBank)} (${escapeHtml(order.cardNumberMasked)})\n` +
+    `• <b>Покупатель:</b> ${buyerContact}\n` +
     (order.receiptHash ? `• <b>SHA-256:</b> <code>${escapeHtml(order.receiptHash.slice(0, 16))}…</code>\n` : '') +
     (order.receiptNote ? `• <b>Комментарий:</b> ${escapeHtml(order.receiptNote)}\n` : '') +
-    `\n⚠️ Сверьте поступление в банковском приложении и подтвердите выдачу.`;
+    `\n⚠️ Сверьте поступление в банке и нажмите кнопку ниже.`;
 
   const baseApproveKeyboard = {
     inline_keyboard: [
@@ -1252,7 +1649,7 @@ async function forwardReceiptToAdminTelegram(params: {
       ...baseApproveKeyboard.inline_keyboard,
       [
         webAppOrCallbackBtn(
-          '🛡 Открыть очередь чеков (Мини-апп)',
+          '🛡 Открыть админ-панель (Мини-апп)',
           buildMiniAppUrl(miniAppBaseUrl, { tgChat: ADMIN_CHAT_ID, tab: 'admin' }),
           'adm_queue',
         ),
@@ -1260,78 +1657,60 @@ async function forwardReceiptToAdminTelegram(params: {
     ],
   };
 
-  if (telegramFileId) {
-    const first = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
-      chat_id: ADMIN_CHAT_ID,
-      [isDocument ? 'document' : 'photo']: telegramFileId,
-      caption,
-      parse_mode: 'HTML',
-      reply_markup: replyMarkup,
-    });
-    if (first.ok) return first;
-    const retry = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
-      chat_id: ADMIN_CHAT_ID,
-      [isDocument ? 'document' : 'photo']: telegramFileId,
-      caption,
-      parse_mode: 'HTML',
-      reply_markup: baseApproveKeyboard,
-    });
-    if (retry.ok) return retry;
-    return callTelegramJson('sendMessage', {
-      chat_id: ADMIN_CHAT_ID,
-      text: caption,
-      parse_mode: 'HTML',
-      reply_markup: baseApproveKeyboard,
-    });
-  }
+  const targets = overrideTargetChatId ? [overrideTargetChatId] : getReceiptsTargetChatIds();
+  let lastResult: TelegramApiResult = { ok: false, description: 'Не задан чат администратора.' };
+  let anyOk = false;
 
-  const cleanedDataUrl = (previewDataUrl || '').replace(/\s+/g, '');
-  const dataUriMatch = cleanedDataUrl.match(/^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
-  if (dataUriMatch) {
-    const ext = dataUriMatch[1] === 'jpeg' || dataUriMatch[1] === 'jpg' ? 'jpg' : dataUriMatch[1];
-    const mimeType = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
-    const buffer = Buffer.from(dataUriMatch[2], 'base64');
-    const first = await sendTelegramPhotoBuffer({
-      chatId: ADMIN_CHAT_ID,
-      buffer,
-      filename: `receipt-${order.orderCode}.${ext}`,
-      mimeType,
+  for (const targetChatId of targets) {
+    const res = await sendReceiptCardToChat({
+      targetChatId,
       caption,
+      orderCode: order.orderCode,
       replyMarkup,
+      baseApproveKeyboard,
+      previewDataUrl,
+      telegramFileId,
+      isDocument,
     });
-    if (first.ok) return first;
-    // Retry without web_app button in case Mini App URL was rejected by Telegram
-    const retry = await sendTelegramPhotoBuffer({
-      chatId: ADMIN_CHAT_ID,
-      buffer,
-      filename: `receipt-${order.orderCode}.${ext}`,
-      mimeType,
-      caption,
-      replyMarkup: baseApproveKeyboard,
-    });
-    if (retry.ok) return retry;
-    // Final fallback: text message with approve/reject buttons so admin ALWAYS gets notified
-    return callTelegramJson('sendMessage', {
-      chat_id: ADMIN_CHAT_ID,
-      text: caption,
-      parse_mode: 'HTML',
-      reply_markup: baseApproveKeyboard,
-    });
+    if (res.ok) anyOk = true;
+    lastResult = res;
   }
 
-  const msgFirst = await callTelegramJson('sendMessage', {
-    chat_id: ADMIN_CHAT_ID,
-    text: caption,
+  return anyOk ? { ok: true, result: lastResult.result } : lastResult;
+}
+
+async function sendPendingReceiptsToAdminChat(targetChatId: string, miniAppBaseUrl: string): Promise<void> {
+  const pending = Object.values(db.orders)
+    .filter((o) => o.status === 'pending_review')
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 10);
+
+  if (pending.length === 0) {
+    await callTelegramJson('sendMessage', {
+      chat_id: targetChatId,
+      parse_mode: 'HTML',
+      text: '✅ <b>Очередь квитанций пуста!</b> Все чеки проверены.',
+    });
+    return;
+  }
+
+  await callTelegramJson('sendMessage', {
+    chat_id: targetChatId,
     parse_mode: 'HTML',
-    reply_markup: replyMarkup,
+    text: `📋 <b>Квитанций в ожидании на проверку: ${pending.length}</b>\nОтправляю фото и кнопки подтверждения 👇`,
   });
-  if (msgFirst.ok) return msgFirst;
-  return callTelegramJson('sendMessage', {
-    chat_id: ADMIN_CHAT_ID,
-    text: caption,
-    parse_mode: 'HTML',
-    reply_markup: baseApproveKeyboard,
-  });
+
+  for (const ord of pending) {
+    const receipt = await fetchReceiptFromCloud(ord.id);
+    const buyer = db.users[ord.userId];
+    await forwardReceiptToAdminTelegram({
+      order: ord,
+      buyerLabel: buyer?.telegramUsername || buyer?.displayName || ord.buyerEmail,
+      previewDataUrl: receipt?.previewDataUrl,
+      miniAppBaseUrl,
+      overrideTargetChatId: targetChatId,
+    });
+  }
 }
 
 // ============================================================================
@@ -1863,20 +2242,28 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
     const chatId = cb.message?.chat?.id ? String(cb.message.chat.id) : fromId;
     const data = String(cb.data || '');
 
-    if (!chatId || !isValidChatId(chatId)) {
+    if (!chatId || !isValidTargetChatId(chatId)) {
       await callTelegramJson('answerCallbackQuery', { callback_query_id: cb.id });
       return;
     }
 
-    const user = ensureUserInDb({
-      uid: `tg_${chatId}`,
-      displayName: cb.from?.first_name || 'Пользователь',
-      telegramUsername: cb.from?.username ? `@${cb.from.username}` : '',
-      telegramChatId: chatId,
-    });
+    const user = isValidChatId(fromId)
+      ? ensureUserInDb({
+          uid: `tg_${fromId}`,
+          displayName: cb.from?.first_name || 'Пользователь',
+          telegramUsername: cb.from?.username ? `@${cb.from.username}` : '',
+          telegramChatId: fromId,
+        })
+      : ensureUserInDb({
+          uid: `tg_${chatId}`,
+          displayName: cb.from?.first_name || 'Пользователь',
+          telegramUsername: cb.from?.username ? `@${cb.from.username}` : '',
+          telegramChatId: isValidChatId(chatId) ? chatId : '',
+        });
 
     if (data.startsWith('adm_')) {
-      if (fromId !== ADMIN_CHAT_ID || chatId !== ADMIN_CHAT_ID) {
+      const allowedAdminChats = new Set(getReceiptsTargetChatIds());
+      if (fromId !== ADMIN_CHAT_ID || !allowedAdminChats.has(chatId)) {
         await callTelegramJson('answerCallbackQuery', {
           callback_query_id: cb.id,
           text: 'Доступ разрешён только администратору.',
@@ -1892,37 +2279,8 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
       }
 
       if (data === 'adm_queue') {
-        await callTelegramJson('answerCallbackQuery', { callback_query_id: cb.id });
-        const pending = Object.values(db.orders)
-          .filter((o) => o.status === 'pending_review')
-          .sort((a, b) => b.createdAt - a.createdAt)
-          .slice(0, 10);
-        if (pending.length === 0) {
-          await callTelegramJson('sendMessage', {
-            chat_id: ADMIN_CHAT_ID,
-            parse_mode: 'HTML',
-            text: '✅ <b>Очередь чеков пуста!</b> Все квитанции проверены.',
-          });
-        } else {
-          for (const ord of pending) {
-            await callTelegramJson('sendMessage', {
-              chat_id: ADMIN_CHAT_ID,
-              parse_mode: 'HTML',
-              text:
-                `⏳ <b>Заказ <code>${escapeHtml(ord.orderCode)}</code></b>\n` +
-                `• Пакет: <b>${ord.starsAmount.toLocaleString('ru-RU')} ⭐</b> → ${escapeHtml(ord.recipientUsername)}\n` +
-                `• Сумма: <b>${ord.payableUah.toFixed(2)} грн</b> (${escapeHtml(ord.cardBank)})`,
-              reply_markup: {
-                inline_keyboard: [
-                  [
-                    { text: '✅ Подтвердить и выдать', callback_data: `adm_approve:${ord.id}` },
-                    { text: '❌ Отклонить', callback_data: `adm_reject:${ord.id}` },
-                  ],
-                ],
-              },
-            });
-          }
-        }
+        await callTelegramJson('answerCallbackQuery', { callback_query_id: cb.id, text: 'Загружаем чеки...' });
+        await sendPendingReceiptsToAdminChat(chatId, miniAppBaseUrl);
         return;
       }
 
@@ -1959,7 +2317,7 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
         db.autoReminder.enabled = prev;
         saveDatabase();
         await callTelegramJson('sendMessage', {
-          chat_id: ADMIN_CHAT_ID,
+          chat_id: chatId,
           parse_mode: 'HTML',
           text: `💌 <b>Рассылка «Мы скучаем» завершена:</b> отправлено <b>${result.sent}</b>, ошибок <b>${result.failed}</b>.`,
         });
@@ -2000,7 +2358,7 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
             : '\n\n❌ <b>ОТКЛОНЕНО АДМИНОМ</b> (синхронизировано с мини-аппом)';
           if (cb.message.caption) {
             await callTelegramJson('editMessageCaption', {
-              chat_id: ADMIN_CHAT_ID,
+              chat_id: chatId,
               message_id: cb.message.message_id,
               caption: `${escapeHtml(cb.message.caption.slice(0, 880))}${stamp}`,
               parse_mode: 'HTML',
@@ -2008,7 +2366,7 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
             });
           } else if (cb.message.text) {
             await callTelegramJson('editMessageText', {
-              chat_id: ADMIN_CHAT_ID,
+              chat_id: chatId,
               message_id: cb.message.message_id,
               text: `${escapeHtml(cb.message.text.slice(0, 3500))}${stamp}`,
               parse_mode: 'HTML',
@@ -2107,11 +2465,44 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
   // 2. Regular messages
   const msg = update.message;
   const chatId = msg?.chat?.id ? String(msg.chat.id) : '';
+  const fromId = msg?.from?.id ? String(msg.from.id) : '';
+  const text = (msg?.text || '').trim();
+
+  // Admin commands allowed both in Admin DM and in an Admin Group chat
+  if (fromId === ADMIN_CHAT_ID && isValidTargetChatId(chatId)) {
+    if (text.startsWith('/setreceiptchat')) {
+      db.adminReceiptsChatId = chatId === ADMIN_CHAT_ID ? '' : chatId;
+      saveDatabase();
+      await callTelegramJson('sendMessage', {
+        chat_id: chatId,
+        parse_mode: 'HTML',
+        text:
+          chatId === ADMIN_CHAT_ID
+            ? '✅ Квитанции будут приходить в ваш личный чат с ботом.'
+            : `✅ <b>Чат подключён для квитанций!</b>\nТеперь все новые квитанции с фото и кнопками проверки будут приходить сюда (ID <code>${escapeHtml(chatId)}</code>) и в личку админу.`,
+      });
+      return;
+    }
+    if (text.startsWith('/resetreceiptchat')) {
+      db.adminReceiptsChatId = '';
+      saveDatabase();
+      await callTelegramJson('sendMessage', {
+        chat_id: chatId,
+        parse_mode: 'HTML',
+        text: '✅ Дополнительный чат квитанций отключён. Квитанции приходят в личный чат админа с ботом.',
+      });
+      return;
+    }
+    if (text.startsWith('/receipts') || text.startsWith('/checks') || text === '📋 Квитанции на проверку') {
+      await sendPendingReceiptsToAdminChat(chatId, miniAppBaseUrl);
+      return;
+    }
+  }
+
   if (!chatId || !isValidChatId(chatId)) return;
 
   const firstName = (msg?.from?.first_name || 'друг').slice(0, 60);
   const username = msg?.from?.username ? `@${msg.from.username}` : '';
-  const text = (msg?.text || '').trim();
 
   const argRef = text.startsWith('/start') ? (text.split(/\s+/)[1] || '').replace(/^ref_/i, '') : '';
   const user = ensureUserInDb({
@@ -2239,6 +2630,37 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
 
     const now = Date.now();
     db.fingerprints[hash] = { hash, orderId: order.id, userId: user.uid, createdAt: now };
+
+    // Also store a preview copy in db.receipts so the Web Admin Panel displays receipts sent via bot chat
+    try {
+      const previewFileId =
+        hasPhoto && photoArray!.length > 1
+          ? photoArray![Math.min(photoArray!.length - 1, 2)].file_id
+          : fileId;
+      const fileRes = await callTelegramJson('getFile', { file_id: previewFileId });
+      const filePath = (fileRes.result as { file_path?: string } | undefined)?.file_path;
+      if (filePath && getBotToken()) {
+        const imgResp = await fetch(`https://api.telegram.org/file/bot${getBotToken()}/${filePath}`);
+        if (imgResp.ok) {
+          const buf = Buffer.from(await imgResp.arrayBuffer());
+          if (buf.length > 0 && buf.length <= 650000) {
+            const mime = (imgResp.headers.get('content-type') || 'image/jpeg').split(';')[0];
+            const safeMime = /^image\/(jpeg|png|webp)$/.test(mime) ? mime : 'image/jpeg';
+            db.receipts[order.id] = {
+              orderId: order.id,
+              userId: user.uid,
+              receiptHash: hash,
+              previewDataUrl: `data:${safeMime};base64,${buf.toString('base64')}`,
+              createdAt: now,
+            };
+            markReceiptDirty(order.id);
+          }
+        }
+      }
+    } catch {
+      // Non-blocking preview capture
+    }
+
     order.status = 'pending_review';
     order.receiptHash = hash;
     order.receiptFileName = hasPhoto ? 'telegram-photo.jpg' : 'telegram-document';
@@ -2443,6 +2865,7 @@ async function configureBotCommandsAndMiniAppMenu(miniAppBaseUrl: string): Promi
         { command: 'prices', description: 'Пакеты Stars и цены' },
         { command: 'ref', description: 'Реферальная программа 2%' },
         { command: 'orders', description: 'Мои заказы и статусы' },
+        { command: 'receipts', description: 'Очередь квитанций (админ)' },
         { command: 'help', description: 'Помощь и поддержка' },
       ],
     }),
@@ -2559,16 +2982,34 @@ async function startTelegramPolling(miniAppBaseUrl: string): Promise<{
 // EXPRESS SERVER + FULL SHOP & BOT REST API
 // ============================================================================
 
-async function startServer() {
+export function createExpressApp(): express.Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '5mb' }));
 
-  // Allow cross-origin Mini App frontends (e.g. Vercel) to talk cleanly to /api/*
+  // Allow cross-origin Mini App frontends to talk cleanly to /api/*
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const allowedOrigins = new Set<string>();
+    if (forwardedHost) {
+      allowedOrigins.add(`https://${forwardedHost}`);
+      allowedOrigins.add(`http://${forwardedHost}`);
+    }
+    for (const candidate of [process.env.APP_URL, process.env.PUBLIC_MINIAPP_URL]) {
+      if (!candidate) continue;
+      try {
+        allowedOrigins.add(new URL(candidate).origin);
+      } catch {
+        // ignore invalid env URL
+      }
+    }
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -2576,12 +3017,32 @@ async function startServer() {
     next();
   });
 
-  const schedulerTimer = setInterval(() => {
-    if (getBotToken()) {
-      void runAutoReminderCycle(getMiniAppUrl());
+  // Sync shared Turso cloud DB on every API request when configured,
+  // and guarantee writes are flushed BEFORE the serverless response completes.
+  app.use('/api', async (_req: Request, res: Response, next: NextFunction) => {
+    if (isCloudStorageConfigured()) {
+      await hydrateDbFromCloud();
+      const origJson = res.json.bind(res);
+      (res as unknown as { json: (body: unknown) => Response }).json = ((body: unknown) => {
+        if (dbDirty || dirtyReceiptIds.size > 0) {
+          void flushDbToCloud().finally(() => {
+            origJson(body);
+          });
+          return res;
+        }
+        return origJson(body);
+      }) as (body: unknown) => Response;
     }
-  }, 15 * 60 * 1000);
-  schedulerTimer.unref();
+    next();
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      storage: getCloudStorageProvider(),
+      botConfigured: Boolean(getBotToken()),
+    });
+  });
 
   // ---- AUTH ROUTES (ZERO GMAIL / ZERO GOOGLE SIGN-IN) ----
 
@@ -3060,7 +3521,8 @@ async function startServer() {
     saveDatabase();
 
     if (payableUah === 0 && getBotToken()) {
-      void forwardReceiptToAdminTelegram({
+      await ensureVercelWebhookIfNeeded(req);
+      await forwardReceiptToAdminTelegram({
         order,
         buyerLabel: user.telegramUsername || user.displayName,
         miniAppBaseUrl: getMiniAppUrl(req),
@@ -3125,6 +3587,7 @@ async function startServer() {
       previewDataUrl,
       createdAt: now,
     };
+    markReceiptDirty(order.id);
 
     order.status = 'pending_review';
     order.receiptHash = receiptHash;
@@ -3138,6 +3601,7 @@ async function startServer() {
     let adminForwardError = '';
 
     if (getBotToken()) {
+      await ensureVercelWebhookIfNeeded(req);
       try {
         const fwdRes = await forwardReceiptToAdminTelegram({
           order,
@@ -3247,8 +3711,9 @@ async function startServer() {
     });
   });
 
-  app.get('/api/admin/receipts/:orderId', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
-    res.json({ receipt: db.receipts[req.params.orderId] || null });
+  app.get('/api/admin/receipts/:orderId', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+    const receipt = await fetchReceiptFromCloud(req.params.orderId);
+    res.json({ receipt });
   });
 
   app.post('/api/admin/orders/:orderId/approve', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
@@ -3285,6 +3750,39 @@ async function startServer() {
     }
     res.json(result);
   });
+
+  app.post(
+    '/api/admin/orders/:orderId/resend-receipt-bot',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthRequest, res: Response) => {
+      if (!getBotToken()) {
+        res.status(400).json({ error: 'TELEGRAM_BOT_TOKEN не настроен в переменных окружения.' });
+        return;
+      }
+      const order = db.orders[req.params.orderId];
+      if (!order) {
+        res.status(404).json({ error: 'Заказ не найден.' });
+        return;
+      }
+      await ensureVercelWebhookIfNeeded(req);
+      const receipt = await fetchReceiptFromCloud(order.id);
+      const buyer = db.users[order.userId];
+      const fwdRes = await forwardReceiptToAdminTelegram({
+        order,
+        buyerLabel: buyer?.telegramUsername || buyer?.displayName || order.buyerEmail,
+        previewDataUrl: receipt?.previewDataUrl,
+        miniAppBaseUrl: getMiniAppUrl(req),
+      });
+      if (!fwdRes.ok) {
+        res.status(502).json({
+          error: fwdRes.description || 'Не удалось отправить квитанцию в чат бота. Нажмите /start в @SurvivorShop_bot.',
+        });
+        return;
+      }
+      res.json({ ok: true });
+    },
+  );
 
   app.put('/api/admin/settings', requireAuth, requireAdmin, (req: AuthRequest, res: Response) => {
     const body = req.body as Partial<ShopSettings>;
@@ -3480,13 +3978,14 @@ async function startServer() {
       res.status(401).json({ error: 'Invalid webhook secret' });
       return;
     }
-    res.status(200).json({ ok: true });
     try {
       const liveMini = await resolveLiveMiniAppUrl(req);
       await processTelegramUpdate(req.body as TelegramUpdate, liveMini.activeUrl);
+      await flushDbToCloud();
     } catch (err) {
       console.error('Telegram webhook error:', err);
     }
+    res.status(200).json({ ok: true });
   });
 
   app.get('/api/telegram/status', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
@@ -3848,8 +4347,22 @@ async function startServer() {
     res.json({ ok: true, sent, failed, totalTargets: uniqueChats.size });
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createExpressApp();
+
+  const schedulerTimer = setInterval(() => {
+    if (getBotToken()) {
+      void runAutoReminderCycle(getMiniAppUrl());
+    }
+  }, 15 * 60 * 1000);
+  schedulerTimer.unref();
+
   // Mount Vite in dev or static dist in production
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -3879,4 +4392,6 @@ async function startServer() {
   });
 }
 
-void startServer();
+if (!IS_VERCEL) {
+  void startServer();
+}
