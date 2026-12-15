@@ -2577,12 +2577,30 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
         : '';
 
     // Also allow submitting a receipt directly in bot chat for an active order created inside the Mini App
+    // Match by explicit order code in caption (SRV-XXXXX), userId, buyerTelegramChatId, or @username
+    const captionText = (msg?.caption || '').trim();
+    const captionCodeMatch = captionText.match(/\bSRV-[A-Z0-9]{4,8}\b/i);
+    if (!targetOrderId && captionCodeMatch) {
+      const wantedCode = captionCodeMatch[0].toUpperCase();
+      const byCode = Object.values(db.orders).find(
+        (o) => o.orderCode.toUpperCase() === wantedCode && o.status === 'awaiting_payment',
+      );
+      if (byCode) {
+        targetOrderId = byCode.id;
+      }
+    }
+
     if (!targetOrderId) {
+      const lowerUser = username.toLowerCase();
       const latestUnpaid = Object.values(db.orders)
         .filter(
           (o) =>
             o.status === 'awaiting_payment' &&
-            (o.userId === user.uid || o.buyerTelegramChatId === chatId),
+            (o.userId === user.uid ||
+              o.buyerTelegramChatId === chatId ||
+              (lowerUser &&
+                (o.recipientUsername.toLowerCase() === lowerUser ||
+                  o.buyerEmail.toLowerCase() === lowerUser))),
         )
         .sort((a, b) => b.createdAt - a.createdAt)[0];
       if (latestUnpaid) {
@@ -2590,13 +2608,62 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
       }
     }
 
+    const fileId = hasPhoto ? photoArray![photoArray!.length - 1].file_id : msg!.document!.file_id;
+    const uniqueId = hasPhoto
+      ? photoArray![photoArray!.length - 1].file_unique_id
+      : msg!.document!.file_unique_id;
+
+    // Even if user has no open awaiting_payment order in DB, forward their screenshot directly to Admin chat
+    // so no customer payment receipt is ever dropped.
     if (!targetOrderId) {
+      const buyerLabel = username || firstName;
+      const directCaption =
+        `🧾 <b>Квитанция в чат бота от пользователя</b>\n\n` +
+        `• <b>Покупатель:</b> <a href="tg://user?id=${escapeHtml(chatId)}">${escapeHtml(buyerLabel)}</a> (ID <code>${escapeHtml(chatId)}</code>)\n` +
+        (captionText ? `• <b>Комментарий / код:</b> ${escapeHtml(captionText.slice(0, 300))}\n` : '') +
+        `\nℹ️ Активный заказ в базе не найден — проверьте перевод вручную и свяжитесь с клиентом.`;
+
+      const directMarkup = {
+        inline_keyboard: [
+          [
+            webAppOrCallbackBtn(
+              '🛡 Открыть админ-панель (Мини-апп)',
+              buildMiniAppUrl(miniAppBaseUrl, { tgChat: ADMIN_CHAT_ID, tab: 'admin' }),
+              'adm_queue',
+            ),
+          ],
+        ],
+      };
+
+      const targets = getReceiptsTargetChatIds();
+      let delivered = false;
+      for (const targetChatId of targets) {
+        const res = await sendReceiptCardToChat({
+          targetChatId,
+          caption: directCaption,
+          orderCode: `DIRECT-${chatId}`,
+          replyMarkup: directMarkup,
+          baseApproveKeyboard: { inline_keyboard: [] },
+          telegramFileId: fileId,
+          isDocument: !hasPhoto,
+        });
+        if (res.ok) delivered = true;
+      }
+
       await callTelegramJson('sendMessage', {
         chat_id: chatId,
-        text: '📸 Чтобы отправить квитанцию, сначала создайте заказ через «⭐ Купить Stars» или в мини-аппе.',
+        parse_mode: 'HTML',
+        text: delivered
+          ? `⏳ <b>Квитанция отправлена администратору — в ожидании на проверку</b>\n\nЕсли вы оформляли заказ в мини-аппе, можете также написать сюда код заказа (например <code>SRV-XXXXX</code>).`
+          : '📸 Квитанция получена. Для ускорения проверки убедитесь, что вы создали заказ в мини-аппе или напишите администратору.',
       });
+      recordBotActivity(
+        'receipt',
+        `Прямая квитанция в бот от ${buyerLabel} (ID ${chatId}) · админ: ${delivered ? 'доставлена' : 'ошибка'}`,
+      );
       return;
     }
+
     const order = db.orders[targetOrderId];
     if (!order || order.status !== 'awaiting_payment') {
       botSessions.delete(chatId);
@@ -2613,11 +2680,6 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
       });
       return;
     }
-
-    const fileId = hasPhoto ? photoArray![photoArray!.length - 1].file_id : msg!.document!.file_id;
-    const uniqueId = hasPhoto
-      ? photoArray![photoArray!.length - 1].file_unique_id
-      : msg!.document!.file_unique_id;
     const hash = crypto.createHash('sha256').update(`tg_file:${uniqueId}`).digest('hex');
 
     if (db.fingerprints[hash]) {
@@ -3519,6 +3581,7 @@ export function createExpressApp(): express.Express {
 
     db.orders[orderId] = order;
     saveDatabase();
+    await flushDbToCloud();
 
     if (payableUah === 0 && getBotToken()) {
       await ensureVercelWebhookIfNeeded(req);
@@ -3534,28 +3597,15 @@ export function createExpressApp(): express.Express {
 
   app.post('/api/shop/orders/:orderId/receipt', requireAuth, async (req: AuthRequest, res: Response) => {
     const uid = req.auth!.uid;
-    const order = db.orders[req.params.orderId];
-    if (!order || (order.userId !== uid && req.auth!.role !== 'admin')) {
-      res.status(404).json({ error: 'Заказ не найден.' });
-      return;
-    }
-    if (order.status !== 'awaiting_payment') {
-      res.status(400).json({ error: 'Загрузить чек можно только для заказа в ожидании оплаты.' });
-      return;
-    }
-    if (Date.now() > order.expiresAtMs) {
-      order.status = 'expired';
-      order.updatedAt = Date.now();
-      saveDatabase();
-      res.status(400).json({ error: 'Время оплаты заказа (30 минут) истекло. Создайте новый заказ.' });
-      return;
-    }
-
+    const reqOrderId = String(req.params.orderId || '').trim();
     const body = req.body as {
       receiptHash?: string;
       receiptFileName?: string;
       receiptNote?: string;
       previewDataUrl?: string;
+      buyerLabel?: string;
+      buyerTelegramChatId?: string;
+      orderSnapshot?: Partial<StarOrder>;
     };
 
     const receiptHash = String(body.receiptHash || '').trim().toLowerCase();
@@ -3571,7 +3621,158 @@ export function createExpressApp(): express.Express {
       res.status(400).json({ error: 'Некорректный формат или размер изображения квитанции.' });
       return;
     }
-    if (db.fingerprints[receiptHash]) {
+
+    let order = db.orders[reqOrderId];
+
+    // Cross-container recovery: if serverless cold-start or pre-cloud session didn't have the order in memory,
+    // safely reconstruct and validate it from orderSnapshot so receipts from ALL users ALWAYS deliver to Admin.
+    if (!order && body.orderSnapshot && /^ord_[a-zA-Z0-9_-]{4,40}$/.test(reqOrderId)) {
+      const snap = body.orderSnapshot;
+      const now = Date.now();
+      const userRec = ensureUserInDb({
+        uid,
+        displayName: String(body.buyerLabel || snap.buyerEmail || 'Покупатель').slice(0, 80),
+        telegramUsername: isValidTgUsername(normalizeTgUsername(String(body.buyerLabel || '')))
+          ? normalizeTgUsername(String(body.buyerLabel || ''))
+          : '',
+        telegramChatId: isValidChatId(body.buyerTelegramChatId)
+          ? body.buyerTelegramChatId.trim()
+          : isValidChatId(req.auth?.tgChatId)
+            ? req.auth!.tgChatId
+            : '',
+      });
+
+      const snapType: 'stars' | 'nft' | 'service' =
+        snap.itemType === 'nft' ? 'nft' : snap.itemType === 'service' ? 'service' : 'stars';
+      const cleanRecipient = normalizeTgUsername(
+        String(snap.recipientUsername || userRec.telegramUsername || '@customer'),
+      );
+      const safeRecipient = isValidTgUsername(cleanRecipient) ? cleanRecipient : '@customer';
+      const activeCard =
+        db.cards.find((c) => c.id === snap.cardId && c.isActive) ||
+        db.cards.find((c) => c.isActive);
+
+      let starsAmount = 0;
+      let baseTotalUah = 0;
+      let nftId: string | undefined;
+      let nftTitle: string | undefined;
+      let nftImageUrl: string | undefined;
+      let nftUnitPriceUah: number | undefined;
+      let serviceId: string | undefined;
+      let serviceTitle: string | undefined;
+      let serviceImageUrl: string | undefined;
+      let serviceUnitPriceUah: number | undefined;
+      let serviceTargetUrl: string | undefined;
+      let quantity: number | undefined;
+
+      if (snapType === 'nft' && snap.nftId && NFT_CATALOG_BY_ID[snap.nftId]) {
+        const item = NFT_CATALOG_BY_ID[snap.nftId];
+        const qty = Math.max(1, Math.min(10, Math.round(Number(snap.quantity || 1))));
+        nftId = item.id;
+        nftTitle = item.title;
+        nftImageUrl = item.imageUrl;
+        nftUnitPriceUah = item.priceUah;
+        quantity = qty;
+        baseTotalUah = round2(item.priceUah * qty);
+      } else if (snapType === 'service' && snap.serviceId && SERVICES_CATALOG_BY_ID[snap.serviceId]) {
+        const svc = SERVICES_CATALOG_BY_ID[snap.serviceId];
+        const qty = Math.max(1, Math.min(20, Math.round(Number(snap.quantity || 1))));
+        serviceId = svc.id;
+        serviceTitle = svc.title;
+        serviceImageUrl = svc.imageUrl;
+        serviceUnitPriceUah = svc.priceUah;
+        serviceTargetUrl = String(snap.serviceTargetUrl || '').trim().slice(0, 240) || undefined;
+        quantity = qty;
+        baseTotalUah = round2(svc.priceUah * qty);
+      } else {
+        starsAmount = Math.max(50, Math.min(50000, Math.round(Number(snap.starsAmount || 50))));
+        const disc = computeVolumeDiscount(starsAmount, db.settings.volumeDiscounts);
+        baseTotalUah = round2(round2(starsAmount * db.settings.pricePerStarUah) * (1 - disc / 100));
+      }
+
+      const safeKopecks =
+        typeof snap.uniqueKopecks === 'number' && snap.uniqueKopecks >= 0 && snap.uniqueKopecks <= 0.99
+          ? round2(snap.uniqueKopecks)
+          : generateUniqueKopecks();
+      const safePayable =
+        typeof snap.payableUah === 'number' && snap.payableUah > 0 && snap.payableUah <= baseTotalUah + 1
+          ? round2(snap.payableUah)
+          : round2(baseTotalUah + safeKopecks);
+
+      const safeCode =
+        typeof snap.orderCode === 'string' && /^SRV-[A-Z0-9]{4,8}$/i.test(snap.orderCode.trim())
+          ? snap.orderCode.trim().toUpperCase()
+          : generateOrderCode();
+
+      order = {
+        id: reqOrderId,
+        orderCode: safeCode,
+        userId: uid,
+        buyerEmail: userRec.telegramUsername || userRec.displayName || String(body.buyerLabel || 'Покупатель'),
+        buyerTelegramChatId: userRec.telegramChatId || (isValidChatId(body.buyerTelegramChatId) ? body.buyerTelegramChatId : ''),
+        itemType: snapType,
+        nftId,
+        nftTitle,
+        nftImageUrl,
+        nftUnitPriceUah,
+        serviceId,
+        serviceTitle,
+        serviceImageUrl,
+        serviceUnitPriceUah,
+        serviceTargetUrl,
+        quantity,
+        recipientMode: snap.recipientMode === 'gift' ? 'gift' : 'self',
+        recipientUsername: safeRecipient,
+        starsAmount,
+        pricePerStarUah: snapType === 'stars' ? db.settings.pricePerStarUah : 0,
+        discountPercent: snapType === 'stars' ? computeVolumeDiscount(starsAmount, db.settings.volumeDiscounts) : 0,
+        baseTotalUah,
+        bonusUsedUah: 0,
+        uniqueKopecks: safeKopecks,
+        payableUah: safePayable,
+        cardId: activeCard?.id || 'card_mono_main',
+        cardBank: String(snap.cardBank || activeCard?.bankName || 'Monobank').slice(0, 60),
+        cardNumberMasked: activeCard ? maskCardNumber(activeCard.cardNumber) : String(snap.cardNumberMasked || ''),
+        status: 'awaiting_payment',
+        receiptHash: '',
+        receiptFileName: '',
+        receiptNote: '',
+        bankVerifiedByAdmin: false,
+        adminNote: '',
+        referrerUid: userRec.referredByUid || '',
+        referralBonusUah: 0,
+        expiresAtMs: now + db.settings.orderTimeoutMinutes * 60 * 1000,
+        source: 'web',
+        createdAt: now,
+        updatedAt: now,
+      };
+      db.orders[order.id] = order;
+    }
+
+    const ownsByChat = Boolean(req.auth?.tgChatId && order?.buyerTelegramChatId === req.auth.tgChatId);
+    if (!order || (order.userId !== uid && req.auth!.role !== 'admin' && !ownsByChat)) {
+      res.status(404).json({ error: 'Заказ не найден.' });
+      return;
+    }
+
+    // Idempotent retry if the exact same receipt was already uploaded for this order
+    if (order.status === 'pending_review' && order.receiptHash === receiptHash) {
+      res.json({ order, forwardedToAdmin: true, adminForwardError: '' });
+      return;
+    }
+
+    if (order.status !== 'awaiting_payment') {
+      res.status(400).json({ error: 'Загрузить чек можно только для заказа в ожидании оплаты.' });
+      return;
+    }
+    if (Date.now() > order.expiresAtMs) {
+      order.status = 'expired';
+      order.updatedAt = Date.now();
+      saveDatabase();
+      res.status(400).json({ error: 'Время оплаты заказа (30 минут) истекло. Создайте новый заказ.' });
+      return;
+    }
+    if (db.fingerprints[receiptHash] && db.fingerprints[receiptHash].orderId !== order.id) {
       res.status(409).json({
         error: 'Этот скриншот квитанции уже использовался для другого заказа (защита «1 чек = 1 заказ»).',
       });
@@ -3593,10 +3794,19 @@ export function createExpressApp(): express.Express {
     order.receiptHash = receiptHash;
     order.receiptFileName = String(body.receiptFileName || 'receipt.jpg').slice(0, 120);
     order.receiptNote = String(body.receiptNote || '').trim().slice(0, 240);
+    if (!order.buyerTelegramChatId && isValidChatId(body.buyerTelegramChatId)) {
+      order.buyerTelegramChatId = body.buyerTelegramChatId.trim();
+    }
     order.updatedAt = now;
     saveDatabase();
+    await flushDbToCloud();
 
     const user = db.users[uid];
+    const resolvedBuyerLabel =
+      user?.telegramUsername ||
+      String(body.buyerLabel || '').trim() ||
+      user?.displayName ||
+      order.buyerEmail;
     let forwardedToAdmin = false;
     let adminForwardError = '';
 
@@ -3605,7 +3815,7 @@ export function createExpressApp(): express.Express {
       try {
         const fwdRes = await forwardReceiptToAdminTelegram({
           order,
-          buyerLabel: user?.telegramUsername || user?.displayName || order.buyerEmail,
+          buyerLabel: resolvedBuyerLabel,
           previewDataUrl,
           miniAppBaseUrl: getMiniAppUrl(req),
         });

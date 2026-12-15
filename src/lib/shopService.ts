@@ -597,6 +597,23 @@ export async function submitOrderReceipt(params: {
     return updated;
   };
 
+  // Always attempt live server delivery for receipts (even if initial boot briefly flagged offline mode)
+  if (isBackendOfflineMode()) {
+    try {
+      const tgWebApp = (window as unknown as { Telegram?: { WebApp?: { initData?: string; initDataUnsafe?: { user?: { id?: number; username?: string; first_name?: string; photo_url?: string } } } } }).Telegram?.WebApp;
+      const tgUser = tgWebApp?.initDataUnsafe?.user;
+      await initShopSession({
+        initData: tgWebApp?.initData || '',
+        telegramUsername: params.buyerLabel || (tgUser?.username ? `@${tgUser.username}` : ''),
+        displayName: tgUser?.first_name || params.buyerLabel || params.order.buyerEmail,
+        tgChatId: params.buyerTelegramChatId || (tgUser?.id ? String(tgUser.id) : params.order.buyerTelegramChatId),
+        photoUrl: tgUser?.photo_url,
+      });
+    } catch {
+      // Proceed to check offline state below
+    }
+  }
+
   if (isBackendOfflineMode()) {
     const updated = buildLocalPending();
     return {
@@ -618,6 +635,9 @@ export async function submitOrderReceipt(params: {
         receiptFileName: params.receiptFileName,
         receiptNote: params.receiptNote,
         previewDataUrl: params.previewDataUrl,
+        buyerLabel: params.buyerLabel || params.order.buyerEmail,
+        buyerTelegramChatId: params.buyerTelegramChatId || params.order.buyerTelegramChatId,
+        orderSnapshot: params.order,
       },
       requireToken: true,
     });

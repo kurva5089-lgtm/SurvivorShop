@@ -190,43 +190,57 @@ export async function compressReceiptImage(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Файл не является корректным изображением.'));
-    el.src = dataUrl;
-  });
+  const isDirectSafeImage =
+    dataUrl.length <= 800000 &&
+    /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=\s]+$/.test(dataUrl);
 
-  const maxSide = 960;
-  const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
-  let width = Math.max(1, Math.round((img.width || 600) * scale));
-  let height = Math.max(1, Math.round((img.height || 800) * scale));
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Файл не является корректным изображением.'));
+      el.src = dataUrl;
+    });
 
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Не удалось обработать изображение.');
+    const maxSide = 960;
+    const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+    let width = Math.max(1, Math.round((img.width || 600) * scale));
+    let height = Math.max(1, Math.round((img.height || 800) * scale));
 
-  const render = (w: number, h: number, q: number): string => {
-    canvas.width = w;
-    canvas.height = h;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
-    return canvas.toDataURL('image/jpeg', q);
-  };
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      if (isDirectSafeImage) return dataUrl.replace(/\s+/g, '');
+      throw new Error('Не удалось обработать изображение.');
+    }
 
-  let quality = 0.78;
-  let result = render(width, height, quality);
-  while (result.length > 175000 && quality > 0.34) {
-    quality -= 0.12;
-    result = render(width, height, quality);
+    const render = (w: number, h: number, q: number): string => {
+      canvas.width = w;
+      canvas.height = h;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      return canvas.toDataURL('image/jpeg', q);
+    };
+
+    let quality = 0.78;
+    let result = render(width, height, quality);
+    while (result.length > 175000 && quality > 0.34) {
+      quality -= 0.12;
+      result = render(width, height, quality);
+    }
+    for (let step = 0; step < 4 && result.length > 175000; step++) {
+      width = Math.max(240, Math.round(width * 0.78));
+      height = Math.max(240, Math.round(height * 0.78));
+      result = render(width, height, 0.5);
+    }
+    return result;
+  } catch (err) {
+    if (isDirectSafeImage) {
+      return dataUrl.replace(/\s+/g, '');
+    }
+    throw err;
   }
-  for (let step = 0; step < 4 && result.length > 175000; step++) {
-    width = Math.max(240, Math.round(width * 0.78));
-    height = Math.max(240, Math.round(height * 0.78));
-    result = render(width, height, 0.5);
-  }
-  return result;
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {
