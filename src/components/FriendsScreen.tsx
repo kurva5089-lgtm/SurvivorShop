@@ -98,7 +98,7 @@ export function FriendsScreen({
           onClick={onSignIn}
           className="h-11 px-6 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] text-[#0B0F17] font-semibold text-sm transition-colors cursor-pointer"
         >
-          Войти через Google
+          Войти по Telegram @username
         </button>
       </div>
     );

@@ -1,5 +1,4 @@
-import type { Timestamp } from 'firebase/firestore';
-import type { VolumeDiscountTier } from '../types/shop';
+import type { ShopTimestamp, VolumeDiscountTier } from '../types/shop';
 
 export function formatUah(amount: number): string {
   return `${amount.toLocaleString('ru-RU', {
@@ -76,9 +75,9 @@ export function computeVolumeDiscount(
   return Math.min(30, Math.max(0, best));
 }
 
-export function formatTimestamp(ts?: Timestamp | null): string {
+export function formatTimestamp(ts?: ShopTimestamp | null): string {
   if (!ts) return 'Только что';
-  const date = ts.toDate();
+  const date = typeof ts === 'number' ? new Date(ts) : ts.toDate();
   return date.toLocaleString('ru-RU', {
     day: '2-digit',
     month: '2-digit',
@@ -88,9 +87,9 @@ export function formatTimestamp(ts?: Timestamp | null): string {
   });
 }
 
-export function timestampToMs(ts?: Timestamp | null): number {
+export function timestampToMs(ts?: ShopTimestamp | null): number {
   if (!ts) return Date.now();
-  return ts.toMillis();
+  return typeof ts === 'number' ? ts : ts.toMillis();
 }
 
 export function formatCountdown(remainingMs: number): string {
@@ -166,6 +165,7 @@ export interface TelegramWebAppUser {
   first_name?: string;
   last_name?: string;
   username?: string;
+  photo_url?: string;
 }
 
 interface TelegramWindow {
@@ -173,6 +173,7 @@ interface TelegramWindow {
     WebApp?: {
       ready?: () => void;
       expand?: () => void;
+      initData?: string;
       initDataUnsafe?: {
         user?: TelegramWebAppUser;
         start_param?: string;
@@ -188,9 +189,10 @@ interface TelegramWindow {
 export function initTelegramWebApp(): {
   user: TelegramWebAppUser | null;
   startParam: string | null;
+  initData: string;
 } {
   const tg = (window as unknown as TelegramWindow).Telegram?.WebApp;
-  if (!tg) return { user: null, startParam: null };
+  if (!tg) return { user: null, startParam: null, initData: '' };
   try {
     tg.ready?.();
     tg.expand?.();
@@ -200,6 +202,7 @@ export function initTelegramWebApp(): {
   return {
     user: tg.initDataUnsafe?.user ?? null,
     startParam: tg.initDataUnsafe?.start_param ?? null,
+    initData: typeof tg.initData === 'string' ? tg.initData : '',
   };
 }
 

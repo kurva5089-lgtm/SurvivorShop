@@ -47,13 +47,9 @@ import {
   createBroadcast,
   deleteBroadcast,
   deletePaymentCard,
-  fetchAdminEconomics,
-  fetchAllOrdersForAdmin,
-  fetchAllUsersForAdmin,
-  fetchBlacklist,
+  fetchAdminOverview,
   fetchOrderReceiptPreview,
   initializeDefaultShopData,
-  markUsersReminded,
   removeBlacklistEntry,
   replySupportTicket,
   saveAdminEconomics,
@@ -62,15 +58,18 @@ import {
 } from '../lib/shopService';
 import {
   fetchAutoReminderConfig,
+  fetchTelegramBotEvents,
   fetchTelegramBotStatus,
-  notifyTelegramOrderStatus,
   sendTelegramAdminTest,
   sendTelegramBroadcast,
   sendTelegramReminders,
   setupTelegramWebhook,
-  syncTelegramSubscribers,
+  startTelegramPolling,
   updateAutoReminderConfig,
+  updateTelegramMiniAppUrl,
   type AutoReminderConfig,
+  type BotActivityEvent,
+  type BotTrackedOrder,
   type TelegramBotStatus,
 } from '../lib/telegramApi';
 
@@ -152,7 +151,11 @@ export function AdminDashboard({
 
   // Telegram Bot & Reminders state
   const [botStatus, setBotStatus] = useState<TelegramBotStatus | null>(null);
+  const [miniAppUrlInput, setMiniAppUrlInput] = useState('');
+  const [savingMiniAppUrl, setSavingMiniAppUrl] = useState(false);
   const [autoConfig, setAutoConfig] = useState<AutoReminderConfig | null>(null);
+  const [botActivity, setBotActivity] = useState<BotActivityEvent[]>([]);
+  const [botOrders, setBotOrders] = useState<BotTrackedOrder[]>([]);
   const [botActionBusy, setBotActionBusy] = useState(false);
   const [inactiveDays, setInactiveDays] = useState<number>(3);
   const [cooldownDays, setCooldownDays] = useState<number>(5);
@@ -171,19 +174,26 @@ export function AdminDashboard({
   const loadAdminData = async () => {
     setLoading(true);
     try {
-      const [allOrders, allUsers, allBl, econ, tgStatus, autoCfg] = await Promise.all([
-        fetchAllOrdersForAdmin(),
-        fetchAllUsersForAdmin(),
-        fetchBlacklist(),
-        fetchAdminEconomics(),
+      const [overview, tgStatus, autoCfg, tgEvents] = await Promise.all([
+        fetchAdminOverview(),
         fetchTelegramBotStatus().catch(() => null),
         fetchAutoReminderConfig().catch(() => null),
+        fetchTelegramBotEvents().catch(() => null),
       ]);
-      setOrders(allOrders);
-      setUsers(allUsers);
-      setBlacklist(allBl);
-      setEconomics(econ);
-      if (tgStatus) setBotStatus(tgStatus);
+      setOrders(overview.orders);
+      setUsers(overview.users);
+      setBlacklist(overview.blacklist);
+      setEconomics(overview.economics);
+      if (tgStatus) {
+        setBotStatus(tgStatus);
+        if (tgStatus.miniAppUrl) {
+          setMiniAppUrlInput(tgStatus.miniAppUrl);
+        }
+      }
+      if (tgEvents) {
+        setBotActivity(tgEvents.activity);
+        setBotOrders(tgEvents.botOrders);
+      }
       if (autoCfg) {
         setAutoConfig(autoCfg);
         setInactiveDays(autoCfg.inactivityDays);
@@ -191,25 +201,12 @@ export function AdminDashboard({
         setReminderWithBanner(autoCfg.withBanner);
         setReminderCustomText(autoCfg.customMessage || '');
       }
-      // Keep server scheduler synchronized with Firestore users who linked Telegram
-      const linked = allUsers
-        .filter((u) => Boolean(u.telegramChatId))
-        .map((u) => ({
-          chatId: u.telegramChatId!,
-          username: u.telegramUsername,
-          firstName: u.displayName,
-          lastOrderMs: u.lastPurchaseAtMs || 0,
-          lastReminderMs: u.lastReminderSentAtMs || 0,
-          isBlocked: u.isBlocked,
-        }));
-      if (linked.length > 0) {
-        void syncTelegramSubscribers(linked).catch(() => undefined);
-      }
-      setCostStr(String(econ.costPerStarUah));
-      setTonStr(String(econ.fragmentTonRateUah));
+      setCostStr(String(overview.economics.costPerStarUah));
+      setTonStr(String(overview.economics.fragmentTonRateUah));
 
       if (!selectedOrderId) {
-        const firstPending = allOrders.find((o) => o.status === 'pending_review') || allOrders[0];
+        const firstPending =
+          overview.orders.find((o) => o.status === 'pending_review') || overview.orders[0];
         if (firstPending) setSelectedOrderId(firstPending.id);
       }
     } catch (err) {
@@ -311,18 +308,9 @@ export function AdminDashboard({
       const noteText = adminNote || 'Сверено в банке, Stars отправлены через Fragment';
       const res = await adminApproveOrder({
         order: selectedOrder,
-        referralPercent: settings.referralPercent,
+        settings,
         adminNote: noteText,
-      });
-      await notifyTelegramOrderStatus({
-        status: 'completed',
-        orderCode: selectedOrder.orderCode,
-        starsAmount: selectedOrder.starsAmount,
-        recipientUsername: selectedOrder.recipientUsername,
-        adminNote: noteText,
-        buyerTelegramChatId: res.buyerTelegramChatId,
-        referrerTelegramChatId: res.referrerTelegramChatId,
-        referralBonusUah: res.referralBonusUah,
+        bankVerified: selectedOrder.payableUah === 0 ? true : bankVerifiedCheck,
       });
       flash(
         'ok',
@@ -345,16 +333,7 @@ export function AdminDashboard({
       const rejectNote = adminNote || 'Перевод не обнаружен в банковской выписке';
       await adminRejectOrder({
         order: selectedOrder,
-        adminNote: rejectNote,
-      });
-      const buyer = users.find((u) => u.uid === selectedOrder.userId);
-      await notifyTelegramOrderStatus({
-        status: 'rejected',
-        orderCode: selectedOrder.orderCode,
-        starsAmount: selectedOrder.starsAmount,
-        recipientUsername: selectedOrder.recipientUsername,
-        adminNote: rejectNote,
-        buyerTelegramChatId: selectedOrder.buyerTelegramChatId || buyer?.telegramChatId || '',
+        reason: rejectNote,
       });
       flash('ok', `Заказ ${selectedOrder.orderCode} отклонён.`);
       await Promise.all([loadAdminData(), onRefreshGlobal()]);
@@ -450,7 +429,7 @@ export function AdminDashboard({
   const handleAddBlacklist = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!blIdentifier.trim() || !blReason.trim()) {
-      flash('err', 'Укажите @username/email и причину блокировки.');
+      flash('err', 'Укажите @username или Telegram ID и причину блокировки.');
       return;
     }
     setSavingBl(true);
@@ -459,7 +438,7 @@ export function AdminDashboard({
         targetIdentifier: blIdentifier,
         targetUid: blUid,
         reason: blReason,
-        adminUid,
+        blockedBy: adminUid,
       });
       setBlIdentifier('');
       setBlUid('');
@@ -485,7 +464,7 @@ export function AdminDashboard({
         title: bcTitle,
         body: bcBody,
         audience: bcAudience,
-        adminUid,
+        createdBy: adminUid,
       });
 
       let tgNote = '';
@@ -531,6 +510,30 @@ export function AdminDashboard({
     });
   }, [users, inactiveDays]);
 
+  const handleStartPolling = async () => {
+    setBotActionBusy(true);
+    try {
+      await startTelegramPolling();
+      const [refreshed, events] = await Promise.all([
+        fetchTelegramBotStatus().catch(() => null),
+        fetchTelegramBotEvents().catch(() => null),
+      ]);
+      if (refreshed) setBotStatus(refreshed);
+      if (events) {
+        setBotActivity(events.activity);
+        setBotOrders(events.botOrders);
+      }
+      flash(
+        'ok',
+        'Бот @SurvivorShop_bot запущен в режиме Long Polling! Команды, меню и покупка в чате активны прямо сейчас.',
+      );
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Ошибка запуска Long Polling.');
+    } finally {
+      setBotActionBusy(false);
+    }
+  };
+
   const handleSetupWebhook = async () => {
     setBotActionBusy(true);
     try {
@@ -549,11 +552,27 @@ export function AdminDashboard({
     setBotActionBusy(true);
     try {
       await sendTelegramAdminTest();
-      flash('ok', 'Тестовый баннер отправлен администратору в Telegram (ID 8436287757).');
+      flash('ok', 'Тестовый баннер и главное меню отправлены администратору в Telegram (ID 8436287757).');
     } catch (err) {
       flash('err', err instanceof Error ? err.message : 'Ошибка тестовой отправки.');
     } finally {
       setBotActionBusy(false);
+    }
+  };
+
+  const handleSaveMiniAppUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingMiniAppUrl(true);
+    try {
+      const res = await updateTelegramMiniAppUrl(miniAppUrlInput.trim());
+      setMiniAppUrlInput(res.miniAppUrl);
+      const refreshed = await fetchTelegramBotStatus().catch(() => null);
+      if (refreshed) setBotStatus(refreshed);
+      flash('ok', `Кнопка меню и Mini App URL в @SurvivorShop_bot обновлены: ${res.miniAppUrl}`);
+    } catch (err) {
+      flash('err', err instanceof Error ? err.message : 'Ошибка сохранения URL мини-аппа.');
+    } finally {
+      setSavingMiniAppUrl(false);
     }
   };
 
@@ -572,7 +591,6 @@ export function AdminDashboard({
         customMessage: reminderCustomText,
         withBanner: reminderWithBanner,
       });
-      await markUsersReminded(inactiveTelegramUsers.map((u) => u.uid));
       await loadAdminData();
       flash('ok', `Напоминания «Мы скучаем» отправлены: ${res.sent} успешно, ${res.failed} с ошибкой.`);
     } catch (err) {
@@ -767,7 +785,7 @@ export function AdminDashboard({
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Код, @username или email"
+                    placeholder="Код или @username"
                     className="w-full h-10 pl-9 pr-3 rounded-xl bg-[#121824] border border-white/10 text-xs text-white placeholder:text-slate-500 focus:border-[#F5B731] focus:outline-none"
                   />
                 </div>
@@ -980,17 +998,21 @@ export function AdminDashboard({
                   <span
                     className={`text-xs font-medium ${
                       botStatus?.configured
-                        ? botStatus.webhookUrl
+                        ? botStatus.pollingActive
                           ? 'text-emerald-400'
-                          : 'text-amber-300'
+                          : botStatus.webhookUrl
+                            ? 'text-emerald-400'
+                            : 'text-amber-300'
                         : 'text-rose-400'
                     }`}
                   >
                     {!botStatus?.configured
                       ? 'Нужен TELEGRAM_BOT_TOKEN в Secrets'
-                      : botStatus.webhookUrl
-                        ? 'Webhook подключён'
-                        : 'Токен готов · Webhook не настроен'}
+                      : botStatus.pollingActive
+                        ? 'Long Polling активен (бот онлайн)'
+                        : botStatus.webhookUrl
+                          ? 'Webhook подключён'
+                          : 'Токен готов · Нажмите «Запустить бота»'}
                   </span>
                 </div>
 
@@ -1001,16 +1023,20 @@ export function AdminDashboard({
                     </p>
                     <p>
                       Откройте в AI Studio <strong>Settings → Secrets</strong>, добавьте переменную{' '}
-                      <span className="font-mono text-white">TELEGRAM_BOT_TOKEN</span> с токеном из @BotFather, после чего нажмите «Подключить Webhook и меню бота». Токен хранится строго на сервере.
+                      <span className="font-mono text-white">TELEGRAM_BOT_TOKEN</span> с токеном из @BotFather — бот автоматически запустится в режиме Long Polling и начнёт отвечать на /start, покупки и чеки прямо в Telegram.
                     </p>
                   </div>
                 )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs border-y border-white/8 py-4">
                   <div>
-                    <p className="text-slate-400">Webhook URL</p>
-                    <p className="font-mono text-slate-200 truncate mt-1">
-                      {botStatus?.webhookUrl || 'Не установлен'}
+                    <p className="text-slate-400">Режим работы бота</p>
+                    <p className="font-mono text-slate-200 mt-1">
+                      {botStatus?.pollingActive
+                        ? 'Long Polling (getUpdates)'
+                        : botStatus?.webhookUrl
+                          ? 'Webhook (HTTPS)'
+                          : 'Остановлен'}
                     </p>
                   </div>
                   <div>
@@ -1031,11 +1057,20 @@ export function AdminDashboard({
                   <button
                     type="button"
                     disabled={botActionBusy}
-                    onClick={() => void handleSetupWebhook()}
+                    onClick={() => void handleStartPolling()}
                     className="h-11 px-4 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] disabled:opacity-50 text-[#0B0F17] text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer"
                   >
-                    <Webhook className="w-4 h-4" />
-                    Подключить Webhook и меню бота
+                    <Bot className="w-4 h-4" />
+                    Запустить бота (Long Polling)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={botActionBusy}
+                    onClick={() => void handleSetupWebhook()}
+                    className="h-11 px-4 rounded-xl bg-white/8 hover:bg-white/15 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Webhook className="w-4 h-4 text-slate-300" />
+                    Режим Webhook (для VPS)
                   </button>
                   <button
                     type="button"
@@ -1047,7 +1082,155 @@ export function AdminDashboard({
                     Тест: отправить баннер админу (8436287757)
                   </button>
                 </div>
+
+                {/* Public Mini App URL setting for Bot web_app buttons */}
+                <form
+                  onSubmit={handleSaveMiniAppUrl}
+                  className="pt-4 border-t border-white/8 space-y-2.5"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                    <label htmlFor="bot-miniapp-url" className="text-xs font-medium text-slate-200">
+                      Публичный HTTPS-адрес мини-аппа для кнопок в @SurvivorShop_bot
+                    </label>
+                    <span className="text-[11px] text-slate-500">
+                      Укажите опубликованную ссылку (Share / Publish), чтобы мини-апп открывался без входа Google
+                    </span>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <input
+                      id="bot-miniapp-url"
+                      type="url"
+                      value={miniAppUrlInput}
+                      onChange={(e) => setMiniAppUrlInput(e.target.value)}
+                      placeholder="https://..."
+                      className="flex-1 h-10 px-3.5 rounded-xl bg-[#0B0F17] border border-white/10 focus:border-[#F5B731] focus:outline-none text-xs font-mono text-white placeholder:text-slate-600"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingMiniAppUrl}
+                      className="h-10 px-4 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-50 text-white text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {savingMiniAppUrl ? 'Сохраняем...' : 'Обновить кнопки мини-аппа'}
+                    </button>
+                  </div>
+                  {botStatus && (
+                    <p
+                      className={`text-[11px] leading-relaxed ${
+                        botStatus.miniAppLive ? 'text-emerald-400' : 'text-amber-300'
+                      }`}
+                    >
+                      {botStatus.miniAppLive
+                        ? 'Публичный HTTPS-адрес доступен (HTTP 200) — мини-апп открывается в Telegram без входа Google.'
+                        : `Адрес пока недоступен публично (HTTP ${botStatus.miniAppProbeStatus || 404}). Нажмите «Publish» в правом верхнем углу AI Studio, скопируйте опубликованный URL и вставьте сюда — до этого бот открывает покупку прямо в чате без ошибки 404.`}
+                    </p>
+                  )}
+                </form>
+
+                {/* In-bot & Mini App capabilities summary */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 text-xs">
+                  <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-white/6 space-y-1">
+                    <p className="font-semibold text-white">Мини-апп в боте</p>
+                    <p className="text-slate-400">
+                      Кнопка меню «⭐ Survivor Shop» и кнопки WebApp под баннером /start без входа через Gmail.
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-white/6 space-y-1">
+                    <p className="font-semibold text-white">Покупка в мини-аппе и чате</p>
+                    <p className="text-slate-400">
+                      Единая база заказов, карт UA, курсов и реферальных бонусов 2% для бота и сайта.
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-white/6 space-y-1">
+                    <p className="font-semibold text-white">Проверка в Telegram</p>
+                    <p className="text-slate-400">
+                      Квитанции с мини-аппа и из бота приходят в ID 8436287757 с кнопками «Подтвердить / Отклонить».
+                    </p>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-white/6 space-y-1">
+                    <p className="font-semibold text-white">Админ-меню /admin</p>
+                    <p className="text-slate-400">
+                      Статистика, сверка чеков и рассылка «Мы скучаем» прямо из Telegram или веб-консоли.
+                    </p>
+                  </div>
+                </div>
               </div>
+
+              {/* Live Bot Activity & Telegram Orders Feed */}
+              {(botActivity.length > 0 || botOrders.length > 0) && (
+                <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                  <div className="bg-[#121824] border border-white/8 rounded-2xl p-6 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-base font-bold text-white">
+                        Журнал действий бота ({botActivity.length})
+                      </h2>
+                      <Bot className="w-4 h-4 text-[#F5B731]" />
+                    </div>
+                    {botActivity.length === 0 ? (
+                      <p className="text-xs text-slate-400">
+                        События появятся после первого /start или заказа в @SurvivorShop_bot.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-white/6 max-h-64 overflow-y-auto text-xs">
+                        {botActivity.map((ev) => (
+                          <div key={ev.id} className="py-2.5 flex items-start justify-between gap-3">
+                            <p className="text-slate-200">{ev.summary}</p>
+                            <span className="font-mono text-slate-500 shrink-0 tabular-nums">
+                              {new Date(ev.atMs).toLocaleTimeString('ru-RU', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-[#121824] border border-white/8 rounded-2xl p-6 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-base font-bold text-white">
+                        Синхронизация заказов с Telegram ({botOrders.length})
+                      </h2>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                    </div>
+                    {botOrders.length === 0 ? (
+                      <p className="text-xs text-slate-400">
+                        Здесь отображаются заказы из бота и решения админа из Telegram.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-white/6 max-h-64 overflow-y-auto text-xs">
+                        {botOrders.map((ord) => (
+                          <div key={ord.orderCode} className="py-2.5 flex items-center justify-between gap-3">
+                            <div>
+                              <p className="font-mono font-semibold text-white">
+                                {ord.orderCode} · {ord.starsAmount} ⭐ ({ord.source === 'bot' ? 'Из бота' : 'С сайта'})
+                              </p>
+                              <p className="text-slate-400">
+                                {ord.recipientUsername} · {ord.payableUah.toFixed(2)} грн
+                              </p>
+                            </div>
+                            <span
+                              className={
+                                ord.status === 'completed'
+                                  ? 'text-emerald-400 font-medium'
+                                  : ord.status === 'rejected'
+                                    ? 'text-rose-400 font-medium'
+                                    : 'text-amber-300 font-medium'
+                              }
+                            >
+                              {ord.status === 'completed'
+                                ? 'Подтверждён'
+                                : ord.status === 'rejected'
+                                  ? 'Отклонён'
+                                  : 'На проверке'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* /start Welcome Banner Preview */}
               <div className="bg-[#121824] border border-white/8 rounded-2xl p-6 space-y-4">
@@ -1055,7 +1238,7 @@ export function AdminDashboard({
                   <div>
                     <h2 className="text-base font-bold text-white">Приветствие после команды /start</h2>
                     <p className="text-xs text-slate-400">
-                      Отправляется пользователю вместе с баннером и кнопками запуска мини-аппа
+                      Открывает мини-апп Survivor Shop прямо в Telegram без входа через Google/Gmail, плюс поддерживает быструю покупку в чате
                     </p>
                   </div>
                   <a
@@ -1082,13 +1265,13 @@ export function AdminDashboard({
                       ⭐ Добро пожаловать в Survivor Shop!
                     </p>
                     <p>
-                      Покупайте Telegram Stars себе или в подарок на любой @username — за пару тапов с оплатой на карты Украины.
+                      Покупайте Telegram Stars себе или в подарок на любой @username — в мини-аппе или прямо в чате без регистрации и Gmail.
                     </p>
                     <p className="text-xs text-slate-400">
-                      • Курс: 1 ⭐ = {formatUah(settings.pricePerStarUah)} · Оплата: Mono, Приват и др. · Рефералка {settings.referralPercent}% пожизненно · Защита чеков SHA-256
+                      • Курс: 1 ⭐ = {formatUah(settings.pricePerStarUah)} · Оплата: Mono, Приват и др. · Рефералка {settings.referralPercent}% пожизненно · Защита чеков
                     </p>
                     <p className="text-xs text-[#F5B731]">
-                      Кнопки: [⭐ Открыть Survivor Shop] · [🎁 Купить в подарок] · [👥 Рефералка 2%] · [💬 Поддержка @SurvivorKlan]
+                      Кнопки в боте: [⭐ Открыть Survivor Shop (Мини-апп)] · [🎁 Купить в подарок] · [👥 Рефералка 2%] · [⚡ Купить прямо в чате]
                     </p>
                   </div>
                 </div>
@@ -1592,7 +1775,7 @@ export function AdminDashboard({
                         type="text"
                         value={blIdentifier}
                         onChange={(e) => setBlIdentifier(e.target.value)}
-                        placeholder="@username или email"
+                        placeholder="@username или Telegram ID"
                         className="h-10 px-3.5 rounded-xl bg-[#0B0F17] border border-white/10 text-xs text-white"
                       />
                       <select

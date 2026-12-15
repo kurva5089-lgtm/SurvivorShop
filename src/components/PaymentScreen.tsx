@@ -24,8 +24,7 @@ import {
   sha256File,
   triggerHaptic,
 } from '../lib/utils';
-import { cancelOrExpireOrder, submitOrderReceipt } from '../lib/shopService';
-import { notifyTelegramReceipt } from '../lib/telegramApi';
+import { markOrderExpiredOrCancelled, submitOrderReceipt } from '../lib/shopService';
 
 interface PaymentScreenProps {
   order: StarOrder;
@@ -71,7 +70,7 @@ export function PaymentScreen({
   useEffect(() => {
     if (isExpired && !expiredTriggeredRef.current) {
       expiredTriggeredRef.current = true;
-      void cancelOrExpireOrder(order.id, 'expired').then(() => onOrderUpdated());
+      void markOrderExpiredOrCancelled(order.id, 'expired').then(() => onOrderUpdated());
     }
   }, [isExpired, order.id, onOrderUpdated]);
 
@@ -126,26 +125,11 @@ export function PaymentScreen({
     setSubmitting(true);
     try {
       await submitOrderReceipt({
-        orderId: order.id,
-        userId: order.userId,
+        order,
         receiptHash,
         receiptFileName: receiptFile.name,
         receiptNote,
         previewDataUrl,
-      });
-      await notifyTelegramReceipt({
-        orderCode: order.orderCode,
-        recipientUsername: order.recipientUsername,
-        recipientMode: order.recipientMode,
-        starsAmount: order.starsAmount,
-        payableUah: order.payableUah,
-        bonusUsedUah: order.bonusUsedUah,
-        cardBank: order.cardBank,
-        receiptHash,
-        receiptNote,
-        previewDataUrl,
-        buyerTelegramUsername,
-        buyerTelegramChatId: buyerTelegramChatId || order.buyerTelegramChatId,
       });
       triggerHaptic('success');
       await onOrderUpdated();
@@ -160,7 +144,7 @@ export function PaymentScreen({
   const handleCancelOrder = async () => {
     setSubmitting(true);
     try {
-      await cancelOrExpireOrder(order.id, 'cancelled');
+      await markOrderExpiredOrCancelled(order.id, 'cancelled');
       await onOrderUpdated();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Не удалось отменить заказ.');

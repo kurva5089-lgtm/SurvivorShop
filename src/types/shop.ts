@@ -1,6 +1,4 @@
-import type { Timestamp } from 'firebase/firestore';
-
-export const ADMIN_BOOTSTRAP_EMAIL = 'survivor.klan4117@gmail.com';
+export type ShopTimestamp = number | { toDate: () => Date; toMillis: () => number };
 
 export const STAR_PACKAGES = [50, 100, 250, 500, 1000, 5000] as const;
 
@@ -38,7 +36,7 @@ export interface ShopSettings {
   orderTimeoutMinutes: number;
   supportUsername: string;
   volumeDiscounts: VolumeDiscountTier[];
-  updatedAt?: Timestamp;
+  updatedAt?: ShopTimestamp;
 }
 
 export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
@@ -56,7 +54,7 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
 export interface AdminEconomics {
   costPerStarUah: number;
   fragmentTonRateUah: number;
-  updatedAt?: Timestamp;
+  updatedAt?: ShopTimestamp;
 }
 
 export const DEFAULT_ADMIN_ECONOMICS: AdminEconomics = {
@@ -71,12 +69,13 @@ export interface PaymentCard {
   cardHolder: string;
   isActive: boolean;
   dailyLimitUah: number;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
+  createdAt?: ShopTimestamp;
+  updatedAt?: ShopTimestamp;
 }
 
 export interface UserProfile {
   uid: string;
+  role?: 'user' | 'admin';
   email: string;
   displayName: string;
   telegramUsername: string;
@@ -91,10 +90,11 @@ export interface UserProfile {
   blockReason: string;
   lastBonusOrderId: string;
   telegramChatId?: string;
+  photoUrl?: string;
   lastPurchaseAtMs?: number;
   lastReminderSentAtMs?: number;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
+  createdAt?: ShopTimestamp;
+  updatedAt?: ShopTimestamp;
 }
 
 export type OrderStatus =
@@ -132,8 +132,8 @@ export interface StarOrder {
   referrerUid: string;
   referralBonusUah: number;
   expiresAtMs: number;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
+  createdAt?: ShopTimestamp;
+  updatedAt?: ShopTimestamp;
 }
 
 export interface OrderReceipt {
@@ -141,7 +141,7 @@ export interface OrderReceipt {
   userId: string;
   receiptHash: string;
   previewDataUrl: string;
-  createdAt?: Timestamp;
+  createdAt?: ShopTimestamp;
 }
 
 export interface ReferralEarning {
@@ -154,7 +154,7 @@ export interface ReferralEarning {
   starsAmount: number;
   orderTotalUah: number;
   bonusUah: number;
-  createdAt?: Timestamp;
+  createdAt?: ShopTimestamp;
 }
 
 export interface BlacklistEntry {
@@ -163,7 +163,7 @@ export interface BlacklistEntry {
   targetUid: string;
   reason: string;
   blockedBy: string;
-  createdAt?: Timestamp;
+  createdAt?: ShopTimestamp;
 }
 
 export interface BroadcastMessage {
@@ -173,7 +173,7 @@ export interface BroadcastMessage {
   audience: 'all' | 'active_buyers';
   isPublished: boolean;
   createdBy: string;
-  createdAt?: Timestamp;
+  createdAt?: ShopTimestamp;
 }
 
 export interface SupportTicket {
@@ -185,8 +185,8 @@ export interface SupportTicket {
   message: string;
   status: 'open' | 'answered' | 'closed';
   adminReply: string;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
+  createdAt?: ShopTimestamp;
+  updatedAt?: ShopTimestamp;
 }
 
 export type AppScreen = 'home' | 'buy' | 'payment' | 'orders' | 'friends' | 'profile' | 'admin';

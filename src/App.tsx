@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  AlertCircle,
   Home,
+  KeyRound,
   ReceiptText,
+  Send,
   Shield,
   ShoppingBag,
   User as UserIcon,
   Users,
+  X,
 } from 'lucide-react';
-import { auth, logOut, signInWithGoogle } from './lib/firebase';
 import {
   DEFAULT_SHOP_SETTINGS,
   type AppScreen,
@@ -21,15 +23,15 @@ import {
   type UserProfile,
 } from './types/shop';
 import {
-  checkUserIsAdmin,
-  ensureUserProfile,
-  fetchBroadcasts,
-  fetchPaymentCards,
-  fetchShopSettings,
-  fetchSupportTickets,
-  fetchUserOrders,
-  fetchUserReferralEarnings,
+  claimFirstRunAdminPasscode,
+  fetchAdminPasscodeStatus,
+  fetchPublicShopSettings,
+  fetchWorkspaceSnapshot,
+  initShopSession,
+  loginAdminWithPasscode,
+  signOutSession,
 } from './lib/shopService';
+import { getSessionRole } from './lib/sessionClient';
 import { initTelegramWebApp, triggerHaptic } from './lib/utils';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HomeScreen } from './components/HomeScreen';
@@ -42,9 +44,9 @@ import { AdminDashboard } from './components/AdminDashboard';
 
 function SurvivorShopApp() {
   const [authReady, setAuthReady] = useState(false);
-  const [authUser, setAuthUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [verifiedViaTelegram, setVerifiedViaTelegram] = useState(false);
 
   const [settings, setSettings] = useState<ShopSettings>(DEFAULT_SHOP_SETTINGS);
   const [cards, setCards] = useState<PaymentCard[]>([]);
@@ -59,135 +61,213 @@ function SurvivorShopApp() {
   const [buyPresetMode, setBuyPresetMode] = useState<'self' | 'gift'>('self');
   const [activeOrderId, setActiveOrderId] = useState<string>('');
   const [pendingRefCode, setPendingRefCode] = useState<string>('');
-  const [tgHintUsername, setTgHintUsername] = useState<string>('');
   const [tgHintChatId, setTgHintChatId] = useState<string>('');
   const [authError, setAuthError] = useState<string>('');
 
-  // Initialize Telegram WebApp SDK and read ?ref=, ?tg_chat=, ?tab=, ?mode= parameters
-  useEffect(() => {
-    const { user: tgUser, startParam } = initTelegramWebApp();
-    if (tgUser?.username) {
-      setTgHintUsername(`@${tgUser.username}`);
-    }
-    const urlParams = new URLSearchParams(window.location.search);
-    const chatFromTg = tgUser?.id ? String(tgUser.id) : '';
-    const chatFromUrl = (urlParams.get('tg_chat') || '').trim();
-    const resolvedChat = chatFromTg || (/^[0-9]{5,20}$/.test(chatFromUrl) ? chatFromUrl : '');
-    if (resolvedChat) {
-      setTgHintChatId(resolvedChat);
-    }
-
-    const refFromUrl = (urlParams.get('ref') || startParam || '').trim().toUpperCase();
-    if (refFromUrl) {
-      setPendingRefCode(refFromUrl);
-    }
-
-    const modeFromUrl = urlParams.get('mode');
-    if (modeFromUrl === 'gift') {
-      setBuyPresetMode('gift');
-    }
-
-    const starsFromUrl = parseInt(urlParams.get('stars') || '', 10);
-    if (!Number.isNaN(starsFromUrl) && starsFromUrl >= 50 && starsFromUrl <= 50000) {
-      setBuyPresetStars(starsFromUrl);
-    }
-
-    const tabFromUrl = urlParams.get('tab') as AppScreen | null;
-    if (tabFromUrl && ['home', 'buy', 'orders', 'friends', 'profile', 'admin'].includes(tabFromUrl)) {
-      setScreen(tabFromUrl);
-    }
-  }, []);
-
-  // Load public settings on mount
-  const loadPublicSettings = useCallback(async () => {
-    try {
-      const cfg = await fetchShopSettings();
-      setSettings(cfg);
-    } catch {
-      // Keep default settings when offline or not initialized yet
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadPublicSettings();
-  }, [loadPublicSettings]);
-
-  const loadAuthenticatedData = useCallback(
-    async (user: User, adminFlag: boolean) => {
-      setLoadingData(true);
-      try {
-        const [prof, shopCfg, paymentCards, userOrders, refEarnings, msgs, userTickets] =
-          await Promise.all([
-            ensureUserProfile(user, tgHintUsername, tgHintChatId),
-            fetchShopSettings(),
-            fetchPaymentCards(adminFlag),
-            fetchUserOrders(user.uid),
-            fetchUserReferralEarnings(user.uid),
-            fetchBroadcasts(adminFlag),
-            fetchSupportTickets(user.uid, adminFlag),
-          ]);
-        setProfile(prof);
-        setSettings(shopCfg);
-        setCards(paymentCards);
-        setOrders(userOrders);
-        setEarnings(refEarnings);
-        setBroadcasts(msgs);
-        setTickets(userTickets);
-      } catch (err) {
-        console.error('Failed loading user workspace:', err);
-      } finally {
-        setLoadingData(false);
-      }
-    },
-    [tgHintUsername, tgHintChatId],
+  // Inline Telegram @username & Admin Passcode Modal (Zero Google/Gmail login)
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalTab, setAuthModalTab] = useState<'telegram' | 'admin'>('telegram');
+  const [modalUsername, setModalUsername] = useState('');
+  const [modalDisplayName, setModalDisplayName] = useState('');
+  const [modalPasscode, setModalPasscode] = useState('');
+  const [modalPasscodeConfirm, setModalPasscodeConfirm] = useState('');
+  const [modalBusy, setModalBusy] = useState(false);
+  const [modalErr, setModalErr] = useState('');
+  const [adminStatus, setAdminStatus] = useState<{ configuredViaEnv: boolean; claimed: boolean } | null>(
+    null,
   );
 
-  // Firebase Auth subscriber
+  const hydrateWorkspace = useCallback(async () => {
+    setLoadingData(true);
+    try {
+      const snap = await fetchWorkspaceSnapshot();
+      setProfile(snap.profile);
+      setSettings(snap.settings);
+      setCards(snap.cards);
+      setOrders(snap.orders);
+      setEarnings(snap.earnings);
+      setBroadcasts(snap.broadcasts);
+      setTickets(snap.tickets);
+      setIsAdmin(getSessionRole() === 'admin' || snap.profile.role === 'admin');
+    } catch (err) {
+      console.error('Failed loading workspace:', err);
+    } finally {
+      setLoadingData(false);
+    }
+  }, []);
+
+  // Auto-boot Telegram Mini App or seamless browser session on mount (zero Google sign-in)
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setAuthUser(user);
-      setAuthReady(true);
-      if (!user) {
-        setIsAdmin(false);
-        setProfile(null);
-        setCards([]);
-        setOrders([]);
-        setEarnings([]);
-        setBroadcasts([]);
-        setTickets([]);
-        return;
+    let active = true;
+
+    const boot = async () => {
+      const { user: tgUser, startParam, initData } = initTelegramWebApp();
+      const urlParams = new URLSearchParams(window.location.search);
+      const chatFromTg = tgUser?.id ? String(tgUser.id) : '';
+      const chatFromUrl = (urlParams.get('tg_chat') || '').trim();
+      const resolvedChat = chatFromTg || (/^[0-9]{5,20}$/.test(chatFromUrl) ? chatFromUrl : '');
+      if (resolvedChat && active) {
+        setTgHintChatId(resolvedChat);
       }
-      void checkUserIsAdmin(user).then((adminFlag) => {
-        setIsAdmin(adminFlag);
-        void loadAuthenticatedData(user, adminFlag);
-      });
-    });
-    return unsub;
-  }, [loadAuthenticatedData]);
+
+      const rawRef = (urlParams.get('ref') || startParam || '').trim();
+      const cleanRef = rawRef.replace(/^ref_/i, '').toUpperCase();
+      if (cleanRef && active) {
+        setPendingRefCode(cleanRef);
+      }
+
+      const modeFromUrl = urlParams.get('mode');
+      if (modeFromUrl === 'gift' && active) {
+        setBuyPresetMode('gift');
+      }
+
+      const starsFromUrl = parseInt(urlParams.get('stars') || '', 10);
+      if (!Number.isNaN(starsFromUrl) && starsFromUrl >= 50 && starsFromUrl <= 50000 && active) {
+        setBuyPresetStars(starsFromUrl);
+      }
+
+      const tabFromUrl = urlParams.get('tab') as AppScreen | null;
+      if (
+        tabFromUrl &&
+        ['home', 'buy', 'orders', 'friends', 'profile', 'admin'].includes(tabFromUrl) &&
+        active
+      ) {
+        setScreen(tabFromUrl);
+      }
+
+      try {
+        const tgDisplayName = [tgUser?.first_name, tgUser?.last_name].filter(Boolean).join(' ').trim();
+        const session = await initShopSession({
+          initData: initData || undefined,
+          telegramUsername: tgUser?.username ? `@${tgUser.username}` : undefined,
+          displayName: tgDisplayName || undefined,
+          tgChatId: resolvedChat || undefined,
+          photoUrl: tgUser?.photo_url || undefined,
+          refCode: cleanRef || undefined,
+        });
+        if (!active) return;
+        setProfile(session.profile);
+        setIsAdmin(session.role === 'admin');
+        setVerifiedViaTelegram(session.verifiedViaTelegram);
+        await hydrateWorkspace();
+      } catch (err) {
+        if (!active) return;
+        setAuthError(err instanceof Error ? err.message : 'Не удалось подключиться к серверу магазина.');
+        try {
+          const publicSettings = await fetchPublicShopSettings();
+          if (active) setSettings(publicSettings);
+        } catch {
+          // Keep default settings
+        }
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    };
+
+    void boot();
+    return () => {
+      active = false;
+    };
+  }, [hydrateWorkspace]);
 
   const refreshAll = useCallback(async () => {
-    if (!authUser) {
-      await loadPublicSettings();
+    if (!profile) {
+      try {
+        const cfg = await fetchPublicShopSettings();
+        setSettings(cfg);
+      } catch {
+        // ignore
+      }
       return;
     }
-    await loadAuthenticatedData(authUser, isAdmin);
-  }, [authUser, isAdmin, loadAuthenticatedData, loadPublicSettings]);
+    await hydrateWorkspace();
+  }, [profile, hydrateWorkspace]);
 
-  const handleSignIn = async () => {
-    setAuthError('');
+  const openAuthModal = useCallback(
+    (initialTab: 'telegram' | 'admin' = 'telegram') => {
+      setModalErr('');
+      setModalPasscode('');
+      setModalPasscodeConfirm('');
+      setModalUsername(profile?.telegramUsername || '');
+      setModalDisplayName(profile?.displayName === 'Гость Telegram' ? '' : profile?.displayName || '');
+      setAuthModalTab(initialTab);
+      setAuthModalOpen(true);
+      void fetchAdminPasscodeStatus()
+        .then((st) => setAdminStatus(st))
+        .catch(() => setAdminStatus(null));
+    },
+    [profile],
+  );
+
+  const handleTelegramModalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setModalErr('');
+    const cleaned = modalUsername.trim().replace(/^@+/, '');
+    if (!cleaned || !/^[a-zA-Z0-9_]{3,32}$/.test(cleaned)) {
+      setModalErr('Введите корректный Telegram @username (от 3 до 32 латинских символов или цифр).');
+      return;
+    }
+    setModalBusy(true);
     try {
-      await signInWithGoogle();
+      const session = await initShopSession({
+        telegramUsername: `@${cleaned}`,
+        displayName: modalDisplayName.trim() || `@${cleaned}`,
+        tgChatId: tgHintChatId || profile?.telegramChatId || undefined,
+        refCode: pendingRefCode || undefined,
+      });
+      setProfile(session.profile);
+      setIsAdmin(session.role === 'admin');
+      await hydrateWorkspace();
       triggerHaptic('success');
+      setAuthModalOpen(false);
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Не удалось выполнить вход. Разрешите всплывающее окно.',
-      );
+      setModalErr(err instanceof Error ? err.message : 'Не удалось войти по @username.');
+    } finally {
+      setModalBusy(false);
     }
   };
 
-  const handleSignOut = async () => {
-    await logOut();
+  const handleAdminModalSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setModalErr('');
+    const pass = modalPasscode.trim();
+    if (pass.length < 6) {
+      setModalErr('Код администратора должен содержать минимум 6 символов.');
+      return;
+    }
+    const isFirstRunClaim = adminStatus !== null && !adminStatus.claimed && !adminStatus.configuredViaEnv;
+    if (isFirstRunClaim && pass !== modalPasscodeConfirm.trim()) {
+      setModalErr('Введённые коды не совпадают.');
+      return;
+    }
+
+    setModalBusy(true);
+    try {
+      const session = isFirstRunClaim
+        ? await claimFirstRunAdminPasscode(pass)
+        : await loginAdminWithPasscode(pass);
+      setProfile(session.profile);
+      setIsAdmin(session.role === 'admin');
+      await hydrateWorkspace();
+      triggerHaptic('success');
+      setAuthModalOpen(false);
+      setScreen('admin');
+    } catch (err) {
+      setModalErr(err instanceof Error ? err.message : 'Неверный код администратора.');
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    signOutSession();
+    setIsAdmin(false);
+    setProfile(null);
+    setOrders([]);
+    setEarnings([]);
+    setTickets([]);
     setScreen('home');
+    openAuthModal('telegram');
   };
 
   const activeUnpaidOrder = useMemo(
@@ -231,17 +311,6 @@ function SurvivorShopApp() {
   ];
 
   const primaryDesktopAction = () => {
-    if (!authUser) {
-      return (
-        <button
-          type="button"
-          onClick={handleSignIn}
-          className="h-10 px-5 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] text-[#0B0F17] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          Войти
-        </button>
-      );
-    }
     if (isAdmin) {
       return (
         <button
@@ -264,6 +333,9 @@ function SurvivorShopApp() {
       </button>
     );
   };
+
+  const isFirstRunAdminSetup =
+    adminStatus !== null && !adminStatus.claimed && !adminStatus.configuredViaEnv;
 
   return (
     <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col">
@@ -333,8 +405,8 @@ function SurvivorShopApp() {
                 settings={settings}
                 profile={profile}
                 activeOrder={activeUnpaidOrder}
-                isSignedIn={Boolean(authUser)}
-                onSignIn={handleSignIn}
+                isSignedIn={Boolean(profile)}
+                onSignIn={() => openAuthModal('telegram')}
                 onSelectPackage={handleSelectPackage}
                 onOpenOrder={handleOpenOrder}
                 onNavigate={setScreen}
@@ -348,8 +420,8 @@ function SurvivorShopApp() {
                 profile={profile}
                 initialStars={buyPresetStars}
                 initialMode={buyPresetMode}
-                isSignedIn={Boolean(authUser)}
-                onSignIn={handleSignIn}
+                isSignedIn={Boolean(profile)}
+                onSignIn={() => openAuthModal('telegram')}
                 onOrderCreated={handleOrderCreated}
               />
             )}
@@ -369,8 +441,8 @@ function SurvivorShopApp() {
               <OrdersScreen
                 orders={orders}
                 loading={loadingData}
-                isSignedIn={Boolean(authUser)}
-                onSignIn={handleSignIn}
+                isSignedIn={Boolean(profile)}
+                onSignIn={() => openAuthModal('telegram')}
                 onRefresh={() => void refreshAll()}
                 onOpenOrder={handleOpenOrder}
                 onStartBuy={() => setScreen('buy')}
@@ -381,8 +453,8 @@ function SurvivorShopApp() {
               <OrdersScreen
                 orders={orders}
                 loading={loadingData}
-                isSignedIn={Boolean(authUser)}
-                onSignIn={handleSignIn}
+                isSignedIn={Boolean(profile)}
+                onSignIn={() => openAuthModal('telegram')}
                 onRefresh={() => void refreshAll()}
                 onOpenOrder={handleOpenOrder}
                 onStartBuy={() => setScreen('buy')}
@@ -394,9 +466,9 @@ function SurvivorShopApp() {
                 settings={settings}
                 profile={profile}
                 earnings={earnings}
-                isSignedIn={Boolean(authUser)}
+                isSignedIn={Boolean(profile)}
                 pendingRefCode={pendingRefCode}
-                onSignIn={handleSignIn}
+                onSignIn={() => openAuthModal('telegram')}
                 onProfileReload={refreshAll}
                 onSpendBonus={() => {
                   setBuyPresetStars(100);
@@ -411,10 +483,11 @@ function SurvivorShopApp() {
                 settings={settings}
                 profile={profile}
                 isAdmin={isAdmin}
-                isSignedIn={Boolean(authUser)}
+                isSignedIn={Boolean(profile)}
                 broadcasts={broadcasts}
                 tickets={tickets}
-                onSignIn={handleSignIn}
+                onSignIn={() => openAuthModal('telegram')}
+                onOpenAdminLogin={() => openAuthModal('admin')}
                 onSignOut={handleSignOut}
                 onProfileReload={refreshAll}
                 onTicketsReload={refreshAll}
@@ -422,9 +495,9 @@ function SurvivorShopApp() {
               />
             )}
 
-            {screen === 'admin' && isAdmin && authUser && (
+            {screen === 'admin' && isAdmin && profile && (
               <AdminDashboard
-                adminUid={authUser.uid}
+                adminUid={profile.uid}
                 settings={settings}
                 cards={cards}
                 broadcasts={broadcasts}
@@ -436,6 +509,195 @@ function SurvivorShopApp() {
           </>
         )}
       </main>
+
+      {/* Inline Telegram @username & Admin Passcode Modal (No Google/Gmail login) */}
+      {authModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Вход в Survivor Shop"
+        >
+          <div className="w-full max-w-md bg-[#121824] border border-white/10 rounded-2xl p-6 space-y-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold text-white">Аккаунт Survivor Shop</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  {verifiedViaTelegram
+                    ? 'Telegram-сессия подтверждена автоматически'
+                    : 'Без Google и Gmail — вход только через Telegram или код администратора'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(false)}
+                aria-label="Закрыть"
+                className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white inline-flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#0B0F17] rounded-xl border border-white/8">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthModalTab('telegram');
+                  setModalErr('');
+                }}
+                className={`h-9 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  authModalTab === 'telegram'
+                    ? 'bg-[#182132] text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <Send className="w-3.5 h-3.5 text-[#F5B731]" />
+                Telegram @username
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthModalTab('admin');
+                  setModalErr('');
+                }}
+                className={`h-9 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                  authModalTab === 'admin'
+                    ? 'bg-[#182132] text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5 text-[#F5B731]" />
+                Админ-панель
+              </button>
+            </div>
+
+            {authModalTab === 'telegram' ? (
+              <form onSubmit={handleTelegramModalSubmit} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="modal-tg-user" className="text-xs text-slate-400 block">
+                    Ваш Telegram @username
+                  </label>
+                  <input
+                    id="modal-tg-user"
+                    type="text"
+                    autoFocus
+                    maxLength={33}
+                    value={modalUsername}
+                    onChange={(e) => setModalUsername(e.target.value)}
+                    placeholder="@username"
+                    className="w-full h-11 px-4 rounded-xl bg-[#0B0F17] border border-white/10 focus:border-[#F5B731] focus:outline-none text-sm font-mono text-white placeholder:text-slate-600"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="modal-tg-name" className="text-xs text-slate-400 block">
+                    Имя (необязательно)
+                  </label>
+                  <input
+                    id="modal-tg-name"
+                    type="text"
+                    maxLength={80}
+                    value={modalDisplayName}
+                    onChange={(e) => setModalDisplayName(e.target.value)}
+                    placeholder="Как к вам обращаться"
+                    className="w-full h-11 px-4 rounded-xl bg-[#0B0F17] border border-white/10 focus:border-[#F5B731] focus:outline-none text-sm text-white placeholder:text-slate-600"
+                  />
+                </div>
+
+                {modalErr && (
+                  <p className="text-xs text-rose-400 flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{modalErr}</span>
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={modalBusy}
+                  className="w-full h-11 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] disabled:opacity-50 text-[#0B0F17] text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  {modalBusy ? 'Подключаем...' : 'Продолжить в магазине'}
+                </button>
+
+                <p className="text-[11px] text-slate-500 leading-relaxed">
+                  При открытии через <span className="font-mono text-slate-300">@SurvivorShop_bot</span>{' '}
+                  вход происходит автоматически без ввода данных.
+                </p>
+              </form>
+            ) : (
+              <form onSubmit={handleAdminModalSubmit} className="space-y-4">
+                {isFirstRunAdminSetup ? (
+                  <div className="p-3.5 rounded-xl bg-[#0B0F17] border border-[#F5B731]/30 text-xs text-slate-300 leading-relaxed">
+                    <p className="font-semibold text-white">Первичная настройка админ-кода</p>
+                    <p className="mt-1">
+                      Задайте личный код администратора (минимум 6 символов). После сохранения доступ в консоль будет открываться по этому коду или автоматически при входе из Telegram с ID{' '}
+                      <span className="font-mono text-[#F5B731]">8436287757</span>.
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Введите код администратора Survivor Shop. При открытии мини-аппа из Telegram с аккаунта{' '}
+                    <span className="font-mono text-slate-200">@SurvivorKlan</span> (ID 8436287757) права администратора выдаются автоматически.
+                  </p>
+                )}
+
+                <div className="space-y-1.5">
+                  <label htmlFor="modal-admin-pass" className="text-xs text-slate-400 block">
+                    {isFirstRunAdminSetup ? 'Придумайте код администратора' : 'Код администратора'}
+                  </label>
+                  <input
+                    id="modal-admin-pass"
+                    type="password"
+                    autoFocus
+                    minLength={6}
+                    maxLength={128}
+                    value={modalPasscode}
+                    onChange={(e) => setModalPasscode(e.target.value)}
+                    placeholder="Минимум 6 символов"
+                    className="w-full h-11 px-4 rounded-xl bg-[#0B0F17] border border-white/10 focus:border-[#F5B731] focus:outline-none text-sm text-white placeholder:text-slate-600"
+                  />
+                </div>
+
+                {isFirstRunAdminSetup && (
+                  <div className="space-y-1.5">
+                    <label htmlFor="modal-admin-pass-confirm" className="text-xs text-slate-400 block">
+                      Повторите код администратора
+                    </label>
+                    <input
+                      id="modal-admin-pass-confirm"
+                      type="password"
+                      minLength={6}
+                      maxLength={128}
+                      value={modalPasscodeConfirm}
+                      onChange={(e) => setModalPasscodeConfirm(e.target.value)}
+                      placeholder="Повторите код"
+                      className="w-full h-11 px-4 rounded-xl bg-[#0B0F17] border border-white/10 focus:border-[#F5B731] focus:outline-none text-sm text-white placeholder:text-slate-600"
+                    />
+                  </div>
+                )}
+
+                {modalErr && (
+                  <p className="text-xs text-rose-400 flex items-start gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{modalErr}</span>
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={modalBusy}
+                  className="w-full h-11 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] disabled:opacity-50 text-[#0B0F17] text-sm font-semibold transition-colors cursor-pointer"
+                >
+                  {modalBusy
+                    ? 'Проверяем...'
+                    : isFirstRunAdminSetup
+                      ? 'Сохранить код и открыть админку'
+                      : 'Войти в админ-панель'}
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Quiet Desktop Footer */}
       <footer className="hidden lg:block border-t border-white/6 py-6 text-xs text-slate-500">

@@ -1,5 +1,14 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, ArrowRight, CreditCard, Gift, ShieldAlert, User } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  CreditCard,
+  Gift,
+  Pencil,
+  ShieldAlert,
+  User,
+} from 'lucide-react';
 import {
   STAR_PACKAGES,
   VALIDATION_PATTERNS,
@@ -18,7 +27,6 @@ import {
   triggerHaptic,
 } from '../lib/utils';
 import { createStarOrder } from '../lib/shopService';
-import { notifyTelegramReceipt } from '../lib/telegramApi';
 
 interface BuyScreenProps {
   settings: ShopSettings;
@@ -47,6 +55,7 @@ export function BuyScreen({
   const [recipientUsername, setRecipientUsername] = useState<string>(
     initialMode === 'self' ? profile?.telegramUsername || '' : '',
   );
+  const [editingSelfUsername, setEditingSelfUsername] = useState<boolean>(false);
   const [selectedCardId, setSelectedCardId] = useState<string>(cards[0]?.id || '');
   const [useBonusBalance, setUseBonusBalance] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -59,12 +68,21 @@ export function BuyScreen({
 
   useEffect(() => {
     setRecipientMode(initialMode);
-    if (initialMode === 'self' && profile?.telegramUsername) {
-      setRecipientUsername(profile.telegramUsername);
+    if (initialMode === 'self') {
+      setEditingSelfUsername(false);
+      if (profile?.telegramUsername) {
+        setRecipientUsername(profile.telegramUsername);
+      }
     } else if (initialMode === 'gift') {
       setRecipientUsername('');
     }
   }, [initialMode, profile?.telegramUsername]);
+
+  useEffect(() => {
+    if (recipientMode === 'self' && !editingSelfUsername && profile?.telegramUsername) {
+      setRecipientUsername(profile.telegramUsername);
+    }
+  }, [recipientMode, editingSelfUsername, profile?.telegramUsername]);
 
   useEffect(() => {
     if (!selectedCardId && cards.length > 0) {
@@ -159,20 +177,6 @@ export function BuyScreen({
         recipientUsername: normalizedUser,
         useBonusBalance,
       });
-      if (created.status === 'pending_review') {
-        await notifyTelegramReceipt({
-          orderCode: created.orderCode,
-          recipientUsername: created.recipientUsername,
-          recipientMode: created.recipientMode,
-          starsAmount: created.starsAmount,
-          payableUah: created.payableUah,
-          bonusUsedUah: created.bonusUsedUah,
-          cardBank: created.cardBank,
-          receiptNote: created.receiptNote,
-          buyerTelegramUsername: profile.telegramUsername,
-          buyerTelegramChatId: profile.telegramChatId,
-        });
-      }
       triggerHaptic('success');
       onOrderCreated(created);
     } catch (err) {
@@ -219,6 +223,7 @@ export function BuyScreen({
                 type="button"
                 onClick={() => {
                   setRecipientMode('self');
+                  setEditingSelfUsername(false);
                   if (profile?.telegramUsername) setRecipientUsername(profile.telegramUsername);
                 }}
                 className={`h-10 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
@@ -234,6 +239,7 @@ export function BuyScreen({
                 type="button"
                 onClick={() => {
                   setRecipientMode('gift');
+                  setEditingSelfUsername(false);
                   if (recipientUsername === profile?.telegramUsername) setRecipientUsername('');
                 }}
                 className={`h-10 rounded-lg text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
@@ -247,25 +253,75 @@ export function BuyScreen({
               </button>
             </div>
 
-            <div className="space-y-1.5">
-              <label htmlFor="recipient-username" className="text-xs text-slate-400 block">
-                Telegram @username получателя
-              </label>
-              <input
-                id="recipient-username"
-                type="text"
-                value={recipientUsername}
-                onChange={(e) => {
-                  setRecipientUsername(e.target.value);
-                  setErrorMsg('');
-                }}
-                placeholder="@username"
-                className="w-full h-11 px-4 rounded-xl bg-[#0B0F17] border border-white/10 focus:border-[#F5B731] focus:outline-none text-sm text-white font-mono placeholder:text-slate-600"
-              />
-              <p className="text-xs text-slate-500">
-                Проверьте написание: Stars отправляются напрямую на указанный Telegram-аккаунт.
-              </p>
-            </div>
+            {recipientMode === 'self' && profile && (profile.telegramUsername || profile.telegramChatId) && (
+              <div className="p-4 rounded-xl bg-[#0B0F17] border border-[#F5B731]/35 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  {profile.photoUrl ? (
+                    <img
+                      src={profile.photoUrl}
+                      alt={profile.displayName}
+                      referrerPolicy="no-referrer"
+                      className="w-11 h-11 rounded-full object-cover border border-white/15 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-11 h-11 rounded-full bg-[#F5B731]/15 border border-[#F5B731]/35 text-[#F5B731] font-bold text-sm flex items-center justify-center shrink-0">
+                      {(profile.displayName || profile.telegramUsername || 'TG')
+                        .replace(/^@/, '')
+                        .slice(0, 2)
+                        .toUpperCase()}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Ваш Telegram-профиль привязан</span>
+                    </div>
+                    <p className="text-sm font-semibold text-white truncate mt-0.5">
+                      {profile.displayName}
+                    </p>
+                    <p className="text-xs font-mono text-[#F5B731] truncate">
+                      {profile.telegramUsername || `ID ${profile.telegramChatId} · укажите @username`}
+                    </p>
+                  </div>
+                </div>
+                {profile.telegramUsername && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingSelfUsername((v) => !v)}
+                    className="h-9 px-3 rounded-lg bg-white/6 hover:bg-white/12 text-xs text-slate-300 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    {editingSelfUsername ? 'Готово' : 'Изменить'}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {(recipientMode === 'gift' || !profile?.telegramUsername || editingSelfUsername) && (
+              <div className="space-y-1.5">
+                <label htmlFor="recipient-username" className="text-xs text-slate-400 block">
+                  {recipientMode === 'gift'
+                    ? 'Telegram @username друга (получателя подарка)'
+                    : 'Ваш Telegram @username для зачисления Stars'}
+                </label>
+                <input
+                  id="recipient-username"
+                  type="text"
+                  value={recipientUsername}
+                  onChange={(e) => {
+                    setRecipientUsername(e.target.value);
+                    setErrorMsg('');
+                  }}
+                  placeholder="@username"
+                  className="w-full h-11 px-4 rounded-xl bg-[#0B0F17] border border-white/10 focus:border-[#F5B731] focus:outline-none text-sm text-white font-mono placeholder:text-slate-600"
+                />
+                <p className="text-xs text-slate-500">
+                  {recipientMode === 'gift'
+                    ? 'Проверьте написание: Stars поступят напрямую на аккаунт получателя.'
+                    : 'При открытии через @SurvivorShop_bot ваш @username подставляется автоматически.'}
+                </p>
+              </div>
+            )}
           </div>
 
           {/* Package selection */}

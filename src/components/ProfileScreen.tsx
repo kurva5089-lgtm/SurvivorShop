@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Bell,
@@ -29,6 +29,7 @@ interface ProfileScreenProps {
   broadcasts: BroadcastMessage[];
   tickets: SupportTicket[];
   onSignIn: () => void;
+  onOpenAdminLogin: () => void;
   onSignOut: () => void;
   onProfileReload: () => Promise<void>;
   onTicketsReload: () => Promise<void>;
@@ -62,6 +63,7 @@ export function ProfileScreen({
   broadcasts,
   tickets,
   onSignIn,
+  onOpenAdminLogin,
   onSignOut,
   onProfileReload,
   onTicketsReload,
@@ -72,6 +74,13 @@ export function ProfileScreen({
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState('');
   const [profileErr, setProfileErr] = useState('');
+
+  useEffect(() => {
+    if (profile) {
+      setDisplayName(profile.displayName || '');
+      setTelegramUsername(profile.telegramUsername || '');
+    }
+  }, [profile?.uid, profile?.displayName, profile?.telegramUsername]);
 
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [ticketOrderCode, setTicketOrderCode] = useState('');
@@ -145,7 +154,7 @@ export function ProfileScreen({
           onClick={onSignIn}
           className="h-11 px-6 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] text-[#0B0F17] font-semibold text-sm transition-colors cursor-pointer"
         >
-          Войти через Google
+          Войти по Telegram @username
         </button>
       </div>
     );
@@ -154,15 +163,32 @@ export function ProfileScreen({
   return (
     <div className="space-y-6 pb-8">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-bold text-white">Профиль и поддержка</h1>
-          <p className="text-sm text-slate-400">
-            {profile.email} · Выполнено заказов: {profile.completedOrdersCount} · Потрачено:{' '}
-            <span className="font-mono tabular-nums">{formatUah(profile.totalSpentUah)}</span>
-          </p>
+        <div className="flex items-center gap-3.5">
+          {profile.photoUrl ? (
+            <img
+              src={profile.photoUrl}
+              alt={profile.displayName}
+              referrerPolicy="no-referrer"
+              className="w-12 h-12 rounded-full object-cover border border-white/15 shrink-0"
+            />
+          ) : (
+            <div className="w-12 h-12 rounded-full bg-[#F5B731]/15 border border-[#F5B731]/35 text-[#F5B731] font-bold text-base flex items-center justify-center shrink-0">
+              {(profile.displayName || profile.telegramUsername || 'TG')
+                .replace(/^@/, '')
+                .slice(0, 2)
+                .toUpperCase()}
+            </div>
+          )}
+          <div>
+            <h1 className="text-2xl sm:text-3xl font-bold text-white">Профиль и поддержка</h1>
+            <p className="text-sm text-slate-400">
+              {profile.telegramUsername || profile.displayName} · Выполнено заказов: {profile.completedOrdersCount} · Потрачено:{' '}
+              <span className="font-mono tabular-nums">{formatUah(profile.totalSpentUah)}</span>
+            </p>
+          </div>
         </div>
-        <div className="flex items-center gap-2.5">
-          {isAdmin && (
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isAdmin ? (
             <button
               type="button"
               onClick={onOpenAdmin}
@@ -171,14 +197,23 @@ export function ProfileScreen({
               <Shield className="w-3.5 h-3.5" />
               Админ-панель
             </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenAdminLogin}
+              className="h-10 px-4 rounded-xl bg-white/6 hover:bg-white/12 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Shield className="w-3.5 h-3.5 text-[#F5B731]" />
+              Вход для админа
+            </button>
           )}
           <button
             type="button"
-            onClick={onSignOut}
+            onClick={onSignIn}
             className="h-10 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
-            Выйти
+            Сменить @username
           </button>
         </div>
       </div>
