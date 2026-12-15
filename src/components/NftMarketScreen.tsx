@@ -16,7 +16,7 @@ import {
 import {
   NFT_CATALOG,
   type NftCatalogItem,
-} from '../data/nftCatalog';
+} from '../lib/nftCatalog';
 import {
   VALIDATION_PATTERNS,
   type PaymentCard,

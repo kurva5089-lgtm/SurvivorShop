@@ -20,7 +20,7 @@ import {
   type StarOrder,
   type UserProfile,
 } from '../types/shop';
-import { FEATURED_NFT_IDS, NFT_CATALOG, NFT_CATALOG_BY_ID } from '../data/nftCatalog';
+import { FEATURED_NFT_IDS, NFT_CATALOG, NFT_CATALOG_BY_ID } from '../lib/nftCatalog';
 import {
   computeVolumeDiscount,
   copyToClipboard,
