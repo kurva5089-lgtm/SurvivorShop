@@ -1,29 +1,47 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bell,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
+  Clock,
+  Copy,
+  Gift,
   HelpCircle,
   LogOut,
   MessageSquare,
+  Package,
+  Plus,
   Send,
   Shield,
   User,
+  Wallet,
 } from 'lucide-react';
-import type {
-  BroadcastMessage,
-  ShopSettings,
-  SupportTicket,
-  UserProfile,
+import {
+  ORDER_STATUS_META,
+  type AppScreen,
+  type BroadcastMessage,
+  type ShopSettings,
+  type StarOrder,
+  type SupportTicket,
+  type UserProfile,
 } from '../types/shop';
-import { formatTimestamp, formatUah, triggerHaptic } from '../lib/utils';
+import {
+  copyToClipboard,
+  formatStars,
+  formatTimestamp,
+  formatUah,
+  triggerHaptic,
+} from '../lib/utils';
 import { createSupportTicket, updateUserProfileInfo } from '../lib/shopService';
 
 interface ProfileScreenProps {
   settings: ShopSettings;
   profile: UserProfile | null;
+  orders: StarOrder[];
   isAdmin: boolean;
   isSignedIn: boolean;
   broadcasts: BroadcastMessage[];
@@ -34,6 +52,8 @@ interface ProfileScreenProps {
   onProfileReload: () => Promise<void>;
   onTicketsReload: () => Promise<void>;
   onOpenAdmin: () => void;
+  onNavigate: (screen: AppScreen) => void;
+  onOpenOrder: (order: StarOrder) => void;
 }
 
 const FAQ_ITEMS = [
@@ -58,29 +78,34 @@ const FAQ_ITEMS = [
 export function ProfileScreen({
   settings,
   profile,
+  orders,
   isAdmin,
   isSignedIn,
   broadcasts,
   tickets,
   onSignIn,
   onOpenAdminLogin,
-  onSignOut,
   onProfileReload,
   onTicketsReload,
   onOpenAdmin,
+  onNavigate,
+  onOpenOrder,
 }: ProfileScreenProps) {
   const [displayName, setDisplayName] = useState(profile?.displayName || '');
   const [telegramUsername, setTelegramUsername] = useState(profile?.telegramUsername || '');
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState('');
   const [profileErr, setProfileErr] = useState('');
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
 
   useEffect(() => {
     if (profile) {
       setDisplayName(profile.displayName || '');
       setTelegramUsername(profile.telegramUsername || '');
+      setAvatarFailed(false);
     }
-  }, [profile?.uid, profile?.displayName, profile?.telegramUsername]);
+  }, [profile?.uid, profile?.displayName, profile?.telegramUsername, profile?.photoUrl]);
 
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [ticketOrderCode, setTicketOrderCode] = useState('');
@@ -89,6 +114,31 @@ export function ProfileScreen({
   const [sendingTicket, setSendingTicket] = useState(false);
   const [ticketNotice, setTicketNotice] = useState('');
   const [ticketErr, setTicketErr] = useState('');
+
+  const orderStats = useMemo(() => {
+    const total = orders.length;
+    const completed = orders.filter((o) => o.status === 'completed').length;
+    const inProgress = orders.filter(
+      (o) => o.status === 'awaiting_payment' || o.status === 'pending_review',
+    ).length;
+    return {
+      total: Math.max(total, profile?.completedOrdersCount || 0),
+      completed: Math.max(completed, profile?.completedOrdersCount || 0),
+      inProgress,
+    };
+  }, [orders, profile?.completedOrdersCount]);
+
+  const displayTelegramId = profile?.telegramChatId || profile?.uid.replace(/^tg_/, '') || '';
+
+  const handleCopyId = async () => {
+    if (!displayTelegramId) return;
+    const ok = await copyToClipboard(displayTelegramId);
+    if (ok) {
+      triggerHaptic('light');
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1600);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -162,63 +212,226 @@ export function ProfileScreen({
 
   return (
     <div className="space-y-6 pb-8">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          {profile.photoUrl ? (
-            <img
-              src={profile.photoUrl}
-              alt={profile.displayName}
-              referrerPolicy="no-referrer"
-              className="w-12 h-12 rounded-full object-cover border border-white/15 shrink-0"
-            />
-          ) : (
-            <div className="w-12 h-12 rounded-full bg-[#F5B731]/15 border border-[#F5B731]/35 text-[#F5B731] font-bold text-base flex items-center justify-center shrink-0">
-              {(profile.displayName || profile.telegramUsername || 'TG')
-                .replace(/^@/, '')
-                .slice(0, 2)
-                .toUpperCase()}
+      {/* Telegram Hero Profile Card (Avatar + Name + Copyable ID + Balance + CTA) */}
+      <section className="rounded-3xl bg-gradient-to-b from-[#171D2A] to-[#111622] border border-[#F5B731]/25 p-5 sm:p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center gap-4 min-w-0">
+            {profile.photoUrl && !avatarFailed ? (
+              <img
+                src={profile.photoUrl}
+                alt={profile.displayName}
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarFailed(true)}
+                className="w-16 h-16 rounded-full object-cover border-2 border-[#F5B731]/45 shrink-0"
+              />
+            ) : (
+              <div className="w-16 h-16 rounded-full bg-[#F5B731]/15 border-2 border-[#F5B731]/45 text-[#F5B731] font-bold text-lg flex items-center justify-center shrink-0">
+                {(profile.displayName || profile.telegramUsername || 'TG')
+                  .replace(/^@/, '')
+                  .slice(0, 2)
+                  .toUpperCase()}
+              </div>
+            )}
+
+            <div className="min-w-0 space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-xl sm:text-2xl font-bold text-white truncate">
+                  {profile.displayName}
+                </h1>
+                {profile.telegramUsername && (
+                  <span className="text-xs sm:text-sm font-mono text-[#F5B731]">
+                    {profile.telegramUsername}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {displayTelegramId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyId()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0B0F17] border border-white/10 hover:border-[#F5B731]/40 text-xs font-mono text-slate-300 transition-colors cursor-pointer"
+                  >
+                    <span>ID {displayTelegramId}</span>
+                    {copiedId ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-slate-400" />
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
-          )}
-          <div>
-            <h1 className="text-2xl sm:text-3xl font-bold text-white">Профиль и поддержка</h1>
-            <p className="text-sm text-slate-400">
-              {profile.telegramUsername || profile.displayName} · Выполнено заказов: {profile.completedOrdersCount} · Потрачено:{' '}
-              <span className="font-mono tabular-nums">{formatUah(profile.totalSpentUah)}</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin ? (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="h-10 px-4 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] text-[#0B0F17] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                Админ-панель
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenAdminLogin}
+                className="h-10 px-4 rounded-xl bg-white/6 hover:bg-white/12 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Shield className="w-3.5 h-3.5 text-[#F5B731]" />
+                Вход для админа
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="h-10 px-3.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Сменить @username
+            </button>
+          </div>
+        </div>
+
+        {/* Inner Balance Box */}
+        <div className="rounded-2xl bg-[#0B0F17]/90 border border-white/8 p-4 sm:p-5 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 text-sm text-slate-300">
+            <Wallet className="w-4 h-4 text-slate-400" />
+            <span>Бонусный баланс</span>
+          </div>
+          <div className="text-right">
+            <p className="text-xl sm:text-2xl font-bold text-[#F5B731] font-mono tabular-nums">
+              {formatUah(profile.bonusBalanceUah)}
+            </p>
+            <p className="text-[11px] text-slate-400 font-mono tabular-nums">
+              Потрачено: {formatUah(profile.totalSpentUah)}
             </p>
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          {isAdmin ? (
+
+        {/* Full-width Warm Gold Primary CTA */}
+        <button
+          type="button"
+          onClick={() => onNavigate('buy')}
+          className="w-full h-12 px-5 rounded-2xl bg-gradient-to-r from-[#F5C14A] to-[#E5A520] hover:from-[#F8CC64] hover:to-[#EEB12D] text-[#0B0F17] font-semibold text-sm flex items-center justify-between transition-all cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Plus className="w-4 h-4" />
+            Купить Telegram Stars
+          </span>
+          <ChevronRight className="w-4 h-4" />
+        </button>
+      </section>
+
+      {/* Statistics 3-Card Row */}
+      <section className="space-y-3">
+        <h2 className="text-lg font-bold text-white">Статистика</h2>
+        <div className="grid grid-cols-3 gap-3 sm:gap-4">
+          <div className="bg-[#121824] border border-white/8 rounded-2xl p-4 sm:p-5 flex flex-col items-center text-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-[#F5B731]/12 border border-[#F5B731]/25 flex items-center justify-center">
+              <Package className="w-4 h-4 text-[#F5B731]" />
+            </div>
+            <p className="text-2xl font-bold text-white font-mono tabular-nums">{orderStats.total}</p>
+            <p className="text-xs text-slate-400">Всего заказов</p>
+          </div>
+
+          <div className="bg-[#121824] border border-white/8 rounded-2xl p-4 sm:p-5 flex flex-col items-center text-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-emerald-500/12 border border-emerald-500/25 flex items-center justify-center">
+              <Check className="w-4 h-4 text-emerald-400" />
+            </div>
+            <p className="text-2xl font-bold text-white font-mono tabular-nums">
+              {orderStats.completed}
+            </p>
+            <p className="text-xs text-slate-400">Выполнено</p>
+          </div>
+
+          <div className="bg-[#121824] border border-white/8 rounded-2xl p-4 sm:p-5 flex flex-col items-center text-center gap-2">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/12 border border-amber-500/25 flex items-center justify-center">
+              <Clock className="w-4 h-4 text-amber-300" />
+            </div>
+            <p className="text-2xl font-bold text-white font-mono tabular-nums">
+              {orderStats.inProgress}
+            </p>
+            <p className="text-xs text-slate-400">В обработке</p>
+          </div>
+        </div>
+      </section>
+
+      {/* Referral System Row Card */}
+      <button
+        type="button"
+        onClick={() => onNavigate('friends')}
+        className="w-full text-left bg-[#121824] hover:bg-[#161D2C] border border-white/8 hover:border-[#F5B731]/35 rounded-2xl p-4 sm:p-5 flex items-center justify-between gap-4 transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-11 h-11 rounded-xl bg-[#F5B731]/12 border border-[#F5B731]/25 flex items-center justify-center shrink-0">
+            <Gift className="w-5 h-5 text-[#F5B731]" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm sm:text-base font-bold text-white">Реферальная система</p>
+            <p className="text-xs sm:text-sm text-slate-400 truncate">
+              {settings.referralPercent}% с каждой покупки друга · ссылка на @SurvivorShop_bot
+            </p>
+          </div>
+        </div>
+        <ChevronRight className="w-5 h-5 text-slate-400 shrink-0" />
+      </button>
+
+      {/* Purchase History Preview */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-bold text-white">История покупок</h2>
+          {orders.length > 0 && (
             <button
               type="button"
-              onClick={onOpenAdmin}
-              className="h-10 px-4 rounded-xl bg-[#F5B731] hover:bg-[#E5A520] text-[#0B0F17] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              onClick={() => onNavigate('orders')}
+              className="text-xs font-medium text-[#F5B731] hover:underline cursor-pointer"
             >
-              <Shield className="w-3.5 h-3.5" />
-              Админ-панель
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenAdminLogin}
-              className="h-10 px-4 rounded-xl bg-white/6 hover:bg-white/12 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Shield className="w-3.5 h-3.5 text-[#F5B731]" />
-              Вход для админа
+              Все заказы →
             </button>
           )}
-          <button
-            type="button"
-            onClick={onSignIn}
-            className="h-10 px-4 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Сменить @username
-          </button>
         </div>
-      </div>
+        {orders.length === 0 ? (
+          <div className="bg-[#121824] border border-white/8 rounded-2xl p-5 text-sm text-slate-400">
+            Покупок пока нет. Нажмите «Купить Telegram Stars», чтобы оформить первый заказ.
+          </div>
+        ) : (
+          <div className="bg-[#121824] border border-white/8 rounded-2xl divide-y divide-white/6 overflow-hidden">
+            {orders.slice(0, 5).map((ord) => {
+              const meta = ORDER_STATUS_META[ord.status];
+              return (
+                <button
+                  key={ord.id}
+                  type="button"
+                  onClick={() => onOpenOrder(ord)}
+                  className="w-full text-left p-4 hover:bg-white/[0.02] flex items-center justify-between gap-3 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-[#0B0F17] border border-white/8 flex items-center justify-center shrink-0">
+                      <Package className="w-4 h-4 text-slate-400" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-white truncate">
+                        Telegram Stars · {formatStars(ord.starsAmount)} · {ord.recipientUsername}
+                      </p>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        {formatTimestamp(ord.createdAt)} · <span className={meta.tone}>{meta.label}</span>
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-sm font-bold font-mono text-white tabular-nums shrink-0">
+                    {formatUah(ord.payableUah)}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start pt-2">
         {/* Left: Profile & Broadcasts */}
         <div className="lg:col-span-6 space-y-6">
           <form
@@ -285,7 +498,7 @@ export function ProfileScreen({
                 <h2 className="text-base font-bold text-white">Telegram-бот @SurvivorShop_bot</h2>
                 <p className="text-xs text-slate-400">
                   {profile.telegramChatId
-                    ? `Синхронизирован (Chat ID: ${profile.telegramChatId}) — уведомления о выдаче Stars придут в Telegram`
+                    ? `Синхронизирован (ID ${profile.telegramChatId}) — уведомления о выдаче Stars придут в Telegram`
                     : 'Откройте мини-апп через @SurvivorShop_bot, чтобы получать уведомления о статусе заказов в Telegram'}
                 </p>
               </div>

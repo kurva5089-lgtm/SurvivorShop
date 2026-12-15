@@ -1,16 +1,34 @@
-import type {
-  AdminEconomics,
-  BlacklistEntry,
-  BroadcastMessage,
-  OrderReceipt,
-  PaymentCard,
-  ReferralEarning,
-  ShopSettings,
-  StarOrder,
-  SupportTicket,
-  UserProfile,
+import {
+  DEFAULT_ADMIN_ECONOMICS,
+  DEFAULT_SHOP_SETTINGS,
+  type AdminEconomics,
+  type BlacklistEntry,
+  type BroadcastMessage,
+  type OrderReceipt,
+  type PaymentCard,
+  type ReferralEarning,
+  type ShopSettings,
+  type StarOrder,
+  type SupportTicket,
+  type UserProfile,
 } from '../types/shop';
-import { apiRequest, clearSessionAuth, setSessionAuth } from './sessionClient';
+import {
+  ApiUnavailableError,
+  apiRequest,
+  clearSessionAuth,
+  isBackendOfflineMode,
+  setBackendOfflineMode,
+  setSessionAuth,
+} from './sessionClient';
+import {
+  computeVolumeDiscount,
+  generateOrderCode,
+  generateReferralCode,
+  generateUniqueKopecks,
+  maskCardNumber,
+  normalizeUsername,
+  round2,
+} from './utils';
 
 export interface SessionInitResult {
   token: string;
@@ -40,6 +58,82 @@ export interface AdminOverviewData {
   tickets: SupportTicket[];
 }
 
+// Graceful local fallback store used ONLY when deployed on a static host without /api/* backend (e.g. Vercel static)
+const ADMIN_TELEGRAM_ID = '8436287757';
+const LOCAL_DEFAULT_CARDS: PaymentCard[] = [
+  {
+    id: 'card_mono_main',
+    bankName: 'Monobank',
+    cardNumber: '5375 4112 0000 4412',
+    cardHolder: 'Survivor Shop UA',
+    isActive: true,
+    dailyLimitUah: 150000,
+  },
+  {
+    id: 'card_privat_main',
+    bankName: 'ПриватБанк',
+    cardNumber: '5168 7450 0000 8821',
+    cardHolder: 'Survivor Shop UA',
+    isActive: true,
+    dailyLimitUah: 150000,
+  },
+];
+
+let fallbackProfile: UserProfile | null = null;
+let fallbackOrders: StarOrder[] = [];
+let fallbackTickets: SupportTicket[] = [];
+let fallbackSettings: ShopSettings = { ...DEFAULT_SHOP_SETTINGS };
+let fallbackCards: PaymentCard[] = [...LOCAL_DEFAULT_CARDS];
+
+function buildFallbackSession(params: {
+  telegramUsername?: string;
+  displayName?: string;
+  tgChatId?: string;
+  photoUrl?: string;
+  refCode?: string;
+}): SessionInitResult {
+  const safeChat = params.tgChatId && /^[0-9]{5,20}$/.test(params.tgChatId) ? params.tgChatId : '';
+  const cleanTg = params.telegramUsername ? normalizeUsername(params.telegramUsername) : '';
+  const uid = safeChat ? `tg_${safeChat}` : cleanTg ? `tguser_${cleanTg.slice(1).toLowerCase()}` : 'web_guest';
+  const role: 'user' | 'admin' = safeChat === ADMIN_TELEGRAM_ID ? 'admin' : 'user';
+  const now = Date.now();
+  const refCode =
+    fallbackProfile?.uid === uid && fallbackProfile.referralCode
+      ? fallbackProfile.referralCode
+      : generateReferralCode();
+
+  fallbackProfile = {
+    uid,
+    role,
+    email: cleanTg || (safeChat ? `tg_${safeChat}` : uid),
+    displayName: (params.displayName || cleanTg.replace(/^@/, '') || 'Telegram User').slice(0, 80),
+    telegramUsername: cleanTg || fallbackProfile?.telegramUsername || '',
+    telegramChatId: safeChat || fallbackProfile?.telegramChatId || '',
+    photoUrl: params.photoUrl || fallbackProfile?.photoUrl,
+    referralCode: refCode,
+    referredByUid: fallbackProfile?.referredByUid || '',
+    referredByCode: fallbackProfile?.referredByCode || (params.refCode ? params.refCode.toUpperCase() : ''),
+    bonusBalanceUah: fallbackProfile?.bonusBalanceUah || 0,
+    completedOrdersCount: fallbackProfile?.completedOrdersCount || 0,
+    totalSpentUah: fallbackProfile?.totalSpentUah || 0,
+    totalReferralEarnedUah: fallbackProfile?.totalReferralEarnedUah || 0,
+    isBlocked: false,
+    blockReason: '',
+    lastBonusOrderId: '',
+    createdAt: fallbackProfile?.createdAt || now,
+    updatedAt: now,
+  };
+
+  setBackendOfflineMode(true);
+  setSessionAuth('local_tg_session', role, uid);
+  return {
+    token: 'local_tg_session',
+    role,
+    profile: fallbackProfile,
+    verifiedViaTelegram: Boolean(safeChat),
+  };
+}
+
 export async function initShopSession(params: {
   initData?: string;
   telegramUsername?: string;
@@ -49,16 +143,34 @@ export async function initShopSession(params: {
   refCode?: string;
   existingUid?: string;
 }): Promise<SessionInitResult> {
-  const res = await apiRequest<SessionInitResult>('/api/auth/session', {
-    method: 'POST',
-    body: params,
-  });
-  setSessionAuth(res.token, res.role, res.profile.uid);
-  return res;
+  try {
+    const res = await apiRequest<SessionInitResult>('/api/auth/session', {
+      method: 'POST',
+      body: params,
+    });
+    setBackendOfflineMode(false);
+    setSessionAuth(res.token, res.role, res.profile.uid);
+    return res;
+  } catch (err) {
+    if (err instanceof ApiUnavailableError) {
+      return buildFallbackSession(params);
+    }
+    throw err;
+  }
 }
 
-export function fetchAdminPasscodeStatus(): Promise<{ configuredViaEnv: boolean; claimed: boolean }> {
-  return apiRequest('/api/auth/admin-status');
+export async function fetchAdminPasscodeStatus(): Promise<{ configuredViaEnv: boolean; claimed: boolean }> {
+  if (isBackendOfflineMode()) {
+    return { configuredViaEnv: false, claimed: false };
+  }
+  try {
+    return await apiRequest('/api/auth/admin-status');
+  } catch (err) {
+    if (err instanceof ApiUnavailableError) {
+      return { configuredViaEnv: false, claimed: false };
+    }
+    throw err;
+  }
 }
 
 export async function claimFirstRunAdminPasscode(passcode: string): Promise<SessionInitResult> {
@@ -84,12 +196,45 @@ export function signOutSession(): void {
 }
 
 export async function fetchPublicShopSettings(): Promise<ShopSettings> {
-  const res = await apiRequest<{ settings: ShopSettings }>('/api/shop/public');
-  return res.settings;
+  if (isBackendOfflineMode()) return fallbackSettings;
+  try {
+    const res = await apiRequest<{ settings: ShopSettings }>('/api/shop/public');
+    return res.settings;
+  } catch (err) {
+    if (err instanceof ApiUnavailableError) return fallbackSettings;
+    throw err;
+  }
 }
 
-export function fetchWorkspaceSnapshot(): Promise<WorkspaceSnapshot> {
-  return apiRequest<WorkspaceSnapshot>('/api/shop/workspace', { requireToken: true });
+export async function fetchWorkspaceSnapshot(): Promise<WorkspaceSnapshot> {
+  if (isBackendOfflineMode() && fallbackProfile) {
+    return {
+      profile: fallbackProfile,
+      settings: fallbackSettings,
+      cards: fallbackCards,
+      orders: fallbackOrders,
+      earnings: [],
+      broadcasts: [],
+      tickets: fallbackTickets,
+    };
+  }
+  try {
+    return await apiRequest<WorkspaceSnapshot>('/api/shop/workspace', { requireToken: true });
+  } catch (err) {
+    if (err instanceof ApiUnavailableError && fallbackProfile) {
+      setBackendOfflineMode(true);
+      return {
+        profile: fallbackProfile,
+        settings: fallbackSettings,
+        cards: fallbackCards,
+        orders: fallbackOrders,
+        earnings: [],
+        broadcasts: [],
+        tickets: fallbackTickets,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function updateUserProfileInfo(
@@ -98,6 +243,16 @@ export async function updateUserProfileInfo(
   telegramUsername: string,
   telegramChatId?: string,
 ): Promise<UserProfile> {
+  if (isBackendOfflineMode() && fallbackProfile) {
+    fallbackProfile = {
+      ...fallbackProfile,
+      displayName: displayName.trim() || fallbackProfile.displayName,
+      telegramUsername: normalizeUsername(telegramUsername),
+      telegramChatId: telegramChatId || fallbackProfile.telegramChatId,
+      updatedAt: Date.now(),
+    };
+    return fallbackProfile;
+  }
   const res = await apiRequest<{ profile: UserProfile }>('/api/shop/profile', {
     method: 'PATCH',
     body: { displayName, telegramUsername, telegramChatId },
@@ -106,10 +261,18 @@ export async function updateUserProfileInfo(
   return res.profile;
 }
 
-export function bindReferralCodeOnce(
+export async function bindReferralCodeOnce(
   _uid: string,
   code: string,
 ): Promise<{ referrerLabel: string }> {
+  if (isBackendOfflineMode() && fallbackProfile) {
+    const clean = code.trim().toUpperCase();
+    if (clean === fallbackProfile.referralCode) {
+      throw new Error('Самореферал запрещён: нельзя использовать собственный код.');
+    }
+    fallbackProfile = { ...fallbackProfile, referredByCode: clean };
+    return { referrerLabel: clean };
+  }
   return apiRequest('/api/shop/referrals/bind', {
     method: 'POST',
     body: { code },
@@ -126,6 +289,51 @@ export async function createStarOrder(params: {
   recipientUsername: string;
   useBonusBalance: boolean;
 }): Promise<StarOrder> {
+  if (isBackendOfflineMode()) {
+    const now = Date.now();
+    const discountPercent = computeVolumeDiscount(params.starsAmount, params.settings.volumeDiscounts);
+    const rawPrice = round2(params.starsAmount * params.settings.pricePerStarUah);
+    const baseTotalUah = round2(rawPrice * (1 - discountPercent / 100));
+    const bonusUsedUah = params.useBonusBalance
+      ? round2(Math.min(params.profile.bonusBalanceUah, baseTotalUah))
+      : 0;
+    const remaining = round2(Math.max(0, baseTotalUah - bonusUsedUah));
+    const uniqueKopecks = remaining > 0 ? generateUniqueKopecks() : 0;
+    const payableUah = round2(remaining + uniqueKopecks);
+    const order: StarOrder = {
+      id: `ord_${now}`,
+      orderCode: generateOrderCode(),
+      userId: params.profile.uid,
+      buyerEmail: params.profile.telegramUsername || params.profile.uid,
+      buyerTelegramChatId: params.profile.telegramChatId || '',
+      recipientMode: params.recipientMode,
+      recipientUsername: normalizeUsername(params.recipientUsername),
+      starsAmount: params.starsAmount,
+      pricePerStarUah: params.settings.pricePerStarUah,
+      discountPercent,
+      baseTotalUah,
+      bonusUsedUah,
+      uniqueKopecks,
+      payableUah,
+      cardId: params.card.id,
+      cardBank: params.card.bankName,
+      cardNumberMasked: maskCardNumber(params.card.cardNumber),
+      status: payableUah === 0 ? 'pending_review' : 'awaiting_payment',
+      receiptHash: '',
+      receiptFileName: '',
+      receiptNote: '',
+      bankVerifiedByAdmin: false,
+      adminNote: '',
+      referrerUid: params.profile.referredByUid || '',
+      referralBonusUah: 0,
+      expiresAtMs: now + params.settings.orderTimeoutMinutes * 60 * 1000,
+      createdAt: now,
+      updatedAt: now,
+    };
+    fallbackOrders = [order, ...fallbackOrders];
+    return order;
+  }
+
   const res = await apiRequest<{ order: StarOrder }>('/api/shop/orders', {
     method: 'POST',
     body: {
@@ -147,6 +355,18 @@ export async function submitOrderReceipt(params: {
   receiptNote: string;
   previewDataUrl: string;
 }): Promise<StarOrder> {
+  if (isBackendOfflineMode()) {
+    const updated: StarOrder = {
+      ...params.order,
+      status: 'pending_review',
+      receiptHash: params.receiptHash,
+      receiptFileName: params.receiptFileName,
+      receiptNote: params.receiptNote,
+      updatedAt: Date.now(),
+    };
+    fallbackOrders = fallbackOrders.map((o) => (o.id === updated.id ? updated : o));
+    return updated;
+  }
   const res = await apiRequest<{ order: StarOrder }>(
     `/api/shop/orders/${encodeURIComponent(params.order.id)}/receipt`,
     {
@@ -167,6 +387,12 @@ export async function markOrderExpiredOrCancelled(
   orderId: string,
   status: 'expired' | 'cancelled',
 ): Promise<void> {
+  if (isBackendOfflineMode()) {
+    fallbackOrders = fallbackOrders.map((o) =>
+      o.id === orderId ? { ...o, status, updatedAt: Date.now() } : o,
+    );
+    return;
+  }
   await apiRequest(`/api/shop/orders/${encodeURIComponent(orderId)}/status`, {
     method: 'POST',
     body: { status },
@@ -181,6 +407,23 @@ export async function createSupportTicket(params: {
   subject: string;
   message: string;
 }): Promise<SupportTicket> {
+  if (isBackendOfflineMode()) {
+    const now = Date.now();
+    const ticket: SupportTicket = {
+      id: `tkt_${now}`,
+      userId: params.userId,
+      telegramUsername: params.telegramUsername,
+      orderCode: params.orderCode,
+      subject: params.subject,
+      message: params.message,
+      status: 'open',
+      adminReply: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    fallbackTickets = [ticket, ...fallbackTickets];
+    return ticket;
+  }
   const res = await apiRequest<{ ticket: SupportTicket }>('/api/shop/tickets', {
     method: 'POST',
     body: {
@@ -195,11 +438,24 @@ export async function createSupportTicket(params: {
 
 // ---- ADMIN DATA ACTIONS ----
 
-export function fetchAdminOverview(): Promise<AdminOverviewData> {
+export async function fetchAdminOverview(): Promise<AdminOverviewData> {
+  if (isBackendOfflineMode()) {
+    return {
+      orders: fallbackOrders,
+      users: fallbackProfile ? [fallbackProfile] : [],
+      blacklist: [],
+      economics: DEFAULT_ADMIN_ECONOMICS,
+      settings: fallbackSettings,
+      cards: fallbackCards,
+      broadcasts: [],
+      tickets: fallbackTickets,
+    };
+  }
   return apiRequest<AdminOverviewData>('/api/admin/overview', { requireToken: true });
 }
 
 export async function fetchOrderReceiptPreview(orderId: string): Promise<OrderReceipt | null> {
+  if (isBackendOfflineMode()) return null;
   const res = await apiRequest<{ receipt: OrderReceipt | null }>(
     `/api/admin/receipts/${encodeURIComponent(orderId)}`,
     { requireToken: true },
@@ -244,6 +500,10 @@ export async function adminRejectOrder(params: {
 }
 
 export async function saveShopSettings(settings: ShopSettings): Promise<ShopSettings> {
+  if (isBackendOfflineMode()) {
+    fallbackSettings = { ...settings };
+    return fallbackSettings;
+  }
   const res = await apiRequest<{ settings: ShopSettings }>('/api/admin/settings', {
     method: 'PUT',
     body: settings,
@@ -265,6 +525,13 @@ export async function savePaymentCard(
   card: Omit<PaymentCard, 'id' | 'createdAt' | 'updatedAt'>,
   existingId?: string,
 ): Promise<void> {
+  if (isBackendOfflineMode()) {
+    const id = existingId || `card_${Date.now()}`;
+    fallbackCards = existingId
+      ? fallbackCards.map((c) => (c.id === existingId ? { ...c, ...card, id } : c))
+      : [...fallbackCards, { ...card, id }];
+    return;
+  }
   await apiRequest('/api/admin/cards', {
     method: 'POST',
     body: { ...card, id: existingId },
@@ -273,6 +540,10 @@ export async function savePaymentCard(
 }
 
 export async function deletePaymentCard(cardId: string): Promise<void> {
+  if (isBackendOfflineMode()) {
+    fallbackCards = fallbackCards.filter((c) => c.id !== cardId);
+    return;
+  }
   await apiRequest(`/api/admin/cards/${encodeURIComponent(cardId)}`, {
     method: 'DELETE',
     requireToken: true,
@@ -332,5 +603,10 @@ export async function replySupportTicket(
 }
 
 export async function initializeDefaultShopData(): Promise<void> {
+  if (isBackendOfflineMode()) {
+    fallbackCards = [...LOCAL_DEFAULT_CARDS];
+    fallbackSettings = { ...DEFAULT_SHOP_SETTINGS };
+    return;
+  }
   await apiRequest('/api/admin/seed', { method: 'POST', requireToken: true });
 }

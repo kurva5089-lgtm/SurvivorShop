@@ -482,6 +482,7 @@ function SurvivorShopApp() {
               <ProfileScreen
                 settings={settings}
                 profile={profile}
+                orders={orders}
                 isAdmin={isAdmin}
                 isSignedIn={Boolean(profile)}
                 broadcasts={broadcasts}
@@ -492,6 +493,8 @@ function SurvivorShopApp() {
                 onProfileReload={refreshAll}
                 onTicketsReload={refreshAll}
                 onOpenAdmin={() => setScreen('admin')}
+                onNavigate={setScreen}
+                onOpenOrder={handleOpenOrder}
               />
             )}
 

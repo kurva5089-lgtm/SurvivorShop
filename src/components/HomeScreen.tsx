@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Gift, ShieldCheck, Star, Users } from 'lucide-react';
+import { ArrowRight, Check, ChevronRight, Copy, Gift, ShieldCheck, Star, Users } from 'lucide-react';
 import {
   ORDER_STATUS_META,
   STAR_PACKAGES,
@@ -8,7 +8,14 @@ import {
   type StarOrder,
   type UserProfile,
 } from '../types/shop';
-import { computeVolumeDiscount, formatStars, formatUah, round2 } from '../lib/utils';
+import {
+  computeVolumeDiscount,
+  copyToClipboard,
+  formatStars,
+  formatUah,
+  round2,
+  triggerHaptic,
+} from '../lib/utils';
 
 const HERO_IMG = '/src/assets/images/hero_star_emblem_1797281199302.jpg';
 const GIFT_IMG = '/src/assets/images/gift_stars_card_1797281198965.jpg';
@@ -36,9 +43,97 @@ export function HomeScreen({
 }: HomeScreenProps) {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [giftImgFailed, setGiftImgFailed] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
+
+  const displayTelegramId = profile?.telegramChatId || profile?.uid.replace(/^tg_/, '') || '';
+
+  const handleCopyId = async () => {
+    if (!displayTelegramId) return;
+    const ok = await copyToClipboard(displayTelegramId);
+    if (ok) {
+      triggerHaptic('light');
+      setCopiedId(true);
+      window.setTimeout(() => setCopiedId(false), 1600);
+    }
+  };
 
   return (
-    <div className="space-y-10 pb-8">
+    <div className="space-y-8 pb-8">
+      {/* Linked Telegram User Identity Card (Avatar + Name + Copyable Telegram ID) */}
+      {profile && (
+        <div className="bg-gradient-to-r from-[#161C28] via-[#121824] to-[#121824] border border-[#F5B731]/25 rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            {profile.photoUrl && !avatarFailed ? (
+              <img
+                src={profile.photoUrl}
+                alt={profile.displayName}
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarFailed(true)}
+                className="w-14 h-14 rounded-full object-cover border-2 border-[#F5B731]/40 shrink-0"
+              />
+            ) : (
+              <div className="w-14 h-14 rounded-full bg-[#F5B731]/15 border-2 border-[#F5B731]/40 text-[#F5B731] font-bold text-base flex items-center justify-center shrink-0">
+                {(profile.displayName || profile.telegramUsername || 'TG')
+                  .replace(/^@/, '')
+                  .slice(0, 2)
+                  .toUpperCase()}
+              </div>
+            )}
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <p className="text-base sm:text-lg font-bold text-white truncate">
+                  {profile.displayName}
+                </p>
+                {profile.telegramUsername && (
+                  <span className="text-xs font-mono text-[#F5B731] truncate">
+                    {profile.telegramUsername}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {displayTelegramId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyId()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0B0F17] border border-white/10 hover:border-[#F5B731]/40 text-xs font-mono text-slate-300 transition-colors cursor-pointer"
+                  >
+                    <span>ID {displayTelegramId}</span>
+                    {copiedId ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-slate-400" />
+                    )}
+                  </button>
+                )}
+                {!profile.telegramChatId && !profile.telegramUsername && (
+                  <button
+                    type="button"
+                    onClick={onSignIn}
+                    className="text-xs text-[#F5B731] hover:underline cursor-pointer"
+                  >
+                    Привязать @username →
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('profile')}
+            className="flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#0B0F17]/90 border border-white/8 hover:border-[#F5B731]/35 transition-colors cursor-pointer"
+          >
+            <div className="text-right">
+              <p className="text-[11px] text-slate-400">Бонусный баланс</p>
+              <p className="text-sm sm:text-base font-bold text-[#F5B731] font-mono tabular-nums">
+                {formatUah(profile.bonusBalanceUah)}
+              </p>
+            </div>
+            <ChevronRight className="w-4 h-4 text-slate-400" />
+          </button>
+        </div>
+      )}
       {/* Active order quick resume banner */}
       {activeOrder && (
         <div className="bg-[#121824] border border-[#F5B731]/30 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">

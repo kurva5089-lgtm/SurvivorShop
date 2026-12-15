@@ -1,7 +1,14 @@
 import { useState } from 'react';
 import { AlertCircle, Check, CheckCircle2, Copy, Link2, Share2, Users } from 'lucide-react';
 import type { ReferralEarning, ShopSettings, UserProfile } from '../types/shop';
-import { copyToClipboard, formatStars, formatTimestamp, formatUah, triggerHaptic } from '../lib/utils';
+import {
+  copyToClipboard,
+  formatStars,
+  formatTimestamp,
+  formatUah,
+  openTelegramShareLink,
+  triggerHaptic,
+} from '../lib/utils';
 import { bindReferralCodeOnce } from '../lib/shopService';
 
 const REF_ART_IMG = '/src/assets/images/referral_network_art_1797281200483.jpg';
@@ -35,7 +42,7 @@ export function FriendsScreen({
   const [bindSuccess, setBindSuccess] = useState('');
 
   const shareUrl = profile
-    ? `${window.location.origin}${window.location.pathname}?ref=${profile.referralCode}`
+    ? `https://t.me/SurvivorShop_bot?start=ref_${profile.referralCode}`
     : '';
 
   const handleCopy = async (kind: 'link' | 'code', value: string) => {
@@ -49,11 +56,16 @@ export function FriendsScreen({
 
   const handleShare = async () => {
     if (!shareUrl) return;
+    const shareText = `Покупай Telegram Stars на карты Украины в @SurvivorShop_bot — курс 1 ⭐ = ${settings.pricePerStarUah.toFixed(2).replace('.', ',')} грн ⭐`;
+    if (openTelegramShareLink(shareUrl, shareText)) {
+      triggerHaptic('light');
+      return;
+    }
     if (navigator.share) {
       try {
         await navigator.share({
           title: 'Survivor Shop — Telegram Stars',
-          text: 'Покупай Telegram Stars на карты Украины по выгодному курсу:',
+          text: shareText,
           url: shareUrl,
         });
         return;

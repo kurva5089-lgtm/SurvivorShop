@@ -173,6 +173,7 @@ interface TelegramWindow {
     WebApp?: {
       ready?: () => void;
       expand?: () => void;
+      openTelegramLink?: (url: string) => void;
       initData?: string;
       initDataUnsafe?: {
         user?: TelegramWebAppUser;
@@ -204,6 +205,20 @@ export function initTelegramWebApp(): {
     startParam: tg.initDataUnsafe?.start_param ?? null,
     initData: typeof tg.initData === 'string' ? tg.initData : '',
   };
+}
+
+export function openTelegramShareLink(shareUrl: string, text: string): boolean {
+  const tg = (window as unknown as TelegramWindow).Telegram?.WebApp;
+  const tgShare = `https://t.me/share/url?url=${encodeURIComponent(shareUrl)}&text=${encodeURIComponent(text)}`;
+  if (tg?.openTelegramLink) {
+    try {
+      tg.openTelegramLink(tgShare);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function triggerHaptic(type: 'light' | 'success' | 'error' = 'light'): void {

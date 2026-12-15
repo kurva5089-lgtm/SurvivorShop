@@ -713,7 +713,9 @@ function ensureUserInDb(params: {
   const safeChatId = isValidChatId(params.telegramChatId) ? params.telegramChatId.trim() : '';
   const cleanTg = params.telegramUsername ? normalizeTgUsername(params.telegramUsername) : '';
   const validTg = isValidTgUsername(cleanTg) ? cleanTg : '';
-  const safePhoto = sanitizeTelegramPhotoUrl(params.photoUrl);
+  const safePhoto =
+    sanitizeTelegramPhotoUrl(params.photoUrl) ||
+    (safeChatId && getBotToken() ? `/api/telegram/avatar/${safeChatId}` : '');
 
   let user = db.users[params.uid];
   if (!user && safeChatId) {
@@ -749,9 +751,11 @@ function ensureUserInDb(params: {
         changed = true;
       }
     }
-    if (safePhoto && user.photoUrl !== safePhoto) {
-      user.photoUrl = safePhoto;
-      changed = true;
+    if (safePhoto && (!user.photoUrl || sanitizeTelegramPhotoUrl(params.photoUrl))) {
+      if (user.photoUrl !== safePhoto) {
+        user.photoUrl = safePhoto;
+        changed = true;
+      }
     }
     if (changed) {
       user.updatedAt = now;
@@ -2533,6 +2537,63 @@ async function startServer() {
     });
     const token = signSessionToken({ uid: user.uid, role: 'user', tgChatId: user.telegramChatId || undefined });
     res.json({ token, role: 'user', profile: user, verifiedViaTelegram: false });
+  });
+
+  const avatarCache = new Map<string, { buf: Buffer | null; mime: string; atMs: number }>();
+
+  app.get('/api/telegram/avatar/:chatId', async (req: Request, res: Response) => {
+    const chatId = String(req.params.chatId || '').trim();
+    if (!isValidChatId(chatId) || !getBotToken()) {
+      res.status(404).end();
+      return;
+    }
+    const now = Date.now();
+    const cached = avatarCache.get(chatId);
+    if (cached && now - cached.atMs < 30 * 60 * 1000) {
+      if (!cached.buf) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', cached.mime);
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(cached.buf);
+      return;
+    }
+    try {
+      const photosRes = await callTelegramJson('getUserProfilePhotos', {
+        user_id: Number(chatId),
+        limit: 1,
+      });
+      const photos = (photosRes.result as { photos?: Array<Array<{ file_id?: string }>> } | undefined)?.photos;
+      const firstSet = photos?.[0];
+      const fileId = firstSet?.[firstSet.length - 1]?.file_id || firstSet?.[0]?.file_id;
+      if (!fileId) {
+        avatarCache.set(chatId, { buf: null, mime: '', atMs: now });
+        res.status(404).end();
+        return;
+      }
+      const fileRes = await callTelegramJson('getFile', { file_id: fileId });
+      const filePath = (fileRes.result as { file_path?: string } | undefined)?.file_path;
+      if (!filePath) {
+        avatarCache.set(chatId, { buf: null, mime: '', atMs: now });
+        res.status(404).end();
+        return;
+      }
+      const imgResp = await fetch(`https://api.telegram.org/file/bot${getBotToken()}/${filePath}`);
+      if (!imgResp.ok) {
+        avatarCache.set(chatId, { buf: null, mime: '', atMs: now });
+        res.status(404).end();
+        return;
+      }
+      const buf = Buffer.from(await imgResp.arrayBuffer());
+      const mime = imgResp.headers.get('content-type') || 'image/jpeg';
+      avatarCache.set(chatId, { buf, mime, atMs: now });
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      res.send(buf);
+    } catch {
+      res.status(404).end();
+    }
   });
 
   app.get('/api/auth/admin-status', (_req: Request, res: Response) => {
