@@ -203,6 +203,43 @@ export async function initShopSession(params: {
   }
 }
 
+async function tryRecoverLiveSession(hint?: {
+  telegramUsername?: string;
+  displayName?: string;
+  tgChatId?: string;
+  photoUrl?: string;
+}): Promise<boolean> {
+  if (!isBackendOfflineMode()) return true;
+  try {
+    const tgWebApp = (
+      window as unknown as {
+        Telegram?: {
+          WebApp?: {
+            initData?: string;
+            initDataUnsafe?: {
+              user?: { id?: number; username?: string; first_name?: string; photo_url?: string };
+            };
+          };
+        };
+      }
+    ).Telegram?.WebApp;
+    const tgUser = tgWebApp?.initDataUnsafe?.user;
+    await initShopSession({
+      initData: tgWebApp?.initData || '',
+      telegramUsername:
+        hint?.telegramUsername ||
+        fallbackProfile?.telegramUsername ||
+        (tgUser?.username ? `@${tgUser.username}` : ''),
+      displayName: hint?.displayName || tgUser?.first_name || fallbackProfile?.displayName,
+      tgChatId: hint?.tgChatId || (tgUser?.id ? String(tgUser.id) : fallbackProfile?.telegramChatId),
+      photoUrl: hint?.photoUrl || tgUser?.photo_url || fallbackProfile?.photoUrl,
+    });
+    return !isBackendOfflineMode();
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchAdminPasscodeStatus(): Promise<{ configuredViaEnv: boolean; claimed: boolean }> {
   if (isBackendOfflineMode()) {
     return { configuredViaEnv: false, claimed: false };
@@ -334,6 +371,14 @@ export async function createStarOrder(params: {
   useBonusBalance: boolean;
 }): Promise<StarOrder> {
   if (isBackendOfflineMode()) {
+    await tryRecoverLiveSession({
+      telegramUsername: params.profile.telegramUsername,
+      displayName: params.profile.displayName,
+      tgChatId: params.profile.telegramChatId,
+      photoUrl: params.profile.photoUrl,
+    });
+  }
+  if (isBackendOfflineMode()) {
     const now = Date.now();
     const discountPercent = computeVolumeDiscount(params.starsAmount, params.settings.volumeDiscounts);
     const rawPrice = round2(params.starsAmount * params.settings.pricePerStarUah);
@@ -408,6 +453,14 @@ export async function createNftOrder(params: {
   useBonusBalance: boolean;
 }): Promise<StarOrder> {
   const qty = Math.max(1, Math.min(10, Math.round(params.quantity || 1)));
+  if (isBackendOfflineMode()) {
+    await tryRecoverLiveSession({
+      telegramUsername: params.profile.telegramUsername,
+      displayName: params.profile.displayName,
+      tgChatId: params.profile.telegramChatId,
+      photoUrl: params.profile.photoUrl,
+    });
+  }
   if (isBackendOfflineMode()) {
     const now = Date.now();
     const baseTotalUah = round2(params.nftUnitPriceUah * qty);
@@ -488,6 +541,14 @@ export async function createServiceOrder(params: {
   useBonusBalance: boolean;
 }): Promise<StarOrder> {
   const qty = Math.max(1, Math.min(20, Math.round(params.quantity || 1)));
+  if (isBackendOfflineMode()) {
+    await tryRecoverLiveSession({
+      telegramUsername: params.profile.telegramUsername,
+      displayName: params.profile.displayName,
+      tgChatId: params.profile.telegramChatId,
+      photoUrl: params.profile.photoUrl,
+    });
+  }
   if (isBackendOfflineMode()) {
     const now = Date.now();
     const baseTotalUah = round2(params.serviceUnitPriceUah * qty);
@@ -716,6 +777,9 @@ export async function createSupportTicket(params: {
 // ---- ADMIN DATA ACTIONS ----
 
 export async function fetchAdminOverview(): Promise<AdminOverviewData> {
+  if (isBackendOfflineMode()) {
+    await tryRecoverLiveSession();
+  }
   if (isBackendOfflineMode()) {
     return {
       orders: fallbackOrders,

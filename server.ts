@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { NFT_CATALOG_BY_ID } from './src/lib/nftCatalog';
-import { SERVICES_CATALOG_BY_ID } from './src/lib/servicesCatalog';
+import { NFT_CATALOG_BY_ID } from './src/lib/nftCatalog.js';
+import { SERVICES_CATALOG_BY_ID } from './src/lib/servicesCatalog.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3047,7 +3047,31 @@ async function startTelegramPolling(miniAppBaseUrl: string): Promise<{
 export function createExpressApp(): express.Express {
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '5mb' }));
+
+  // Restore original /api/* path when Vercel rewrites /api/(.*) -> /api/index?__vercel_path=$1
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    try {
+      const parsed = new URL(req.url || '/', 'https://localhost');
+      const rewrittenPath = parsed.searchParams.get('__vercel_path');
+      if (rewrittenPath !== null) {
+        parsed.searchParams.delete('__vercel_path');
+        const qs = parsed.searchParams.toString();
+        req.url = `/api/${rewrittenPath.replace(/^\/+/, '')}${qs ? `?${qs}` : ''}`;
+      }
+    } catch {
+      // Keep original req.url
+    }
+    next();
+  });
+
+  const jsonBodyParser = express.json({ limit: '5mb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.body !== undefined && typeof req.body === 'object' && req.body !== null) {
+      next();
+      return;
+    }
+    jsonBodyParser(req, res, next);
+  });
 
   // Allow cross-origin Mini App frontends to talk cleanly to /api/*
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
@@ -4572,7 +4596,8 @@ async function startServer() {
 
   // Mount Vite in dev or static dist in production
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

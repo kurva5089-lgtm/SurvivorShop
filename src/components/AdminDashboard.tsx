@@ -220,6 +220,21 @@ export function AdminDashboard({
 
   useEffect(() => {
     void loadAdminData();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchAdminOverview()
+          .then((overview) => {
+            setOrders(overview.orders);
+            setUsers(overview.users);
+            setBlacklist(overview.blacklist);
+            setEconomics(overview.economics);
+          })
+          .catch(() => {
+            // Silent background refresh
+          });
+      }
+    }, 12000);
+    return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
