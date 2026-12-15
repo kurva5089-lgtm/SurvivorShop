@@ -1,6 +1,18 @@
 import { useState } from 'react';
-import { ArrowRight, Check, ChevronRight, Copy, Gift, ShieldCheck, Star, Users } from 'lucide-react';
 import {
+  ArrowRight,
+  Check,
+  ChevronRight,
+  Copy,
+  Gift,
+  ShieldCheck,
+  ShoppingCart,
+  Sparkles,
+  Star,
+  Users,
+} from 'lucide-react';
+import {
+  formatOrderItemSummary,
   ORDER_STATUS_META,
   STAR_PACKAGES,
   type AppScreen,
@@ -8,6 +20,7 @@ import {
   type StarOrder,
   type UserProfile,
 } from '../types/shop';
+import { FEATURED_NFT_IDS, NFT_CATALOG, NFT_CATALOG_BY_ID } from '../data/nftCatalog';
 import {
   computeVolumeDiscount,
   copyToClipboard,
@@ -20,6 +33,10 @@ import {
 const HERO_IMG = '/src/assets/images/hero_star_emblem_1797281199302.jpg';
 const GIFT_IMG = '/src/assets/images/gift_stars_card_1797281198965.jpg';
 
+const HOME_FEATURED_NFTS = FEATURED_NFT_IDS.slice(0, 4)
+  .map((id) => NFT_CATALOG_BY_ID[id])
+  .filter(Boolean);
+
 interface HomeScreenProps {
   settings: ShopSettings;
   profile: UserProfile | null;
@@ -27,6 +44,7 @@ interface HomeScreenProps {
   isSignedIn: boolean;
   onSignIn: () => void;
   onSelectPackage: (stars: number, mode: 'self' | 'gift') => void;
+  onSelectNft: (nftId: string) => void;
   onOpenOrder: (order: StarOrder) => void;
   onNavigate: (screen: AppScreen) => void;
 }
@@ -38,6 +56,7 @@ export function HomeScreen({
   isSignedIn,
   onSignIn,
   onSelectPackage,
+  onSelectNft,
   onOpenOrder,
   onNavigate,
 }: HomeScreenProps) {
@@ -148,7 +167,7 @@ export function HomeScreen({
               <span>{activeOrder.recipientUsername}</span>
             </div>
             <p className="text-sm sm:text-base font-semibold text-white tabular-nums">
-              {formatStars(activeOrder.starsAmount)} — к оплате {formatUah(activeOrder.payableUah)}
+              {formatOrderItemSummary(activeOrder)} — к оплате {formatUah(activeOrder.payableUah)}
             </p>
           </div>
           <button
@@ -193,6 +212,14 @@ export function HomeScreen({
             >
               Купить себе
               <ArrowRight className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('nft')}
+              className="h-12 px-5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white font-medium text-sm inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-4 h-4 text-[#F5B731]" />
+              NFT-маркет ({NFT_CATALOG.length})
             </button>
             <button
               type="button"
@@ -364,6 +391,65 @@ export function HomeScreen({
               </button>
             );
           })}
+        </div>
+      </section>
+
+      {/* Featured NFT Market Showcase */}
+      <section className="space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+          <div>
+            <h2 className="text-xl sm:text-2xl font-bold text-white">NFT-маркет</h2>
+            <p className="text-sm text-slate-400">
+              {NFT_CATALOG.length} коллекций Telegram NFT · После оплаты выбор модели из множества вариантов
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('nft')}
+            className="text-sm font-medium text-[#F5B731] hover:underline inline-flex items-center gap-1 self-start sm:self-auto cursor-pointer"
+          >
+            Все {NFT_CATALOG.length} NFT
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          {HOME_FEATURED_NFTS.map((nft) => (
+            <button
+              key={nft.id}
+              type="button"
+              onClick={() => onSelectNft(nft.id)}
+              className="text-left group bg-[#12151C] hover:bg-[#171B24] border border-white/8 hover:border-[#F5B731]/40 rounded-2xl p-2.5 sm:p-3 flex flex-col justify-between gap-2.5 transition-all cursor-pointer"
+            >
+              <div className="space-y-2">
+                <div className="aspect-square w-full rounded-xl overflow-hidden bg-[#0B0F17]">
+                  <img
+                    src={nft.imageUrl}
+                    alt={nft.title}
+                    loading="lazy"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                  />
+                </div>
+                <div className="px-0.5 space-y-1">
+                  <p className="text-[13px] sm:text-[15px] font-bold text-white line-clamp-1">
+                    {nft.title}
+                  </p>
+                  <p className="text-[11px] sm:text-xs text-slate-400 leading-[1.35] line-clamp-2">
+                    {nft.description}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1 px-0.5">
+                <span className="text-[15px] sm:text-base font-bold text-white font-mono tabular-nums">
+                  {Math.round(nft.priceUah).toLocaleString('ru-RU')} ₴
+                </span>
+                <span className="w-9 h-9 rounded-xl bg-gradient-to-b from-[#F5C557] to-[#D69B2E] text-[#0B0F17] flex items-center justify-center shrink-0">
+                  <ShoppingCart className="w-4 h-4 stroke-[2.2]" />
+                </span>
+              </div>
+            </button>
+          ))}
         </div>
       </section>
 

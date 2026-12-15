@@ -111,6 +111,12 @@ export interface StarOrder {
   userId: string;
   buyerEmail: string;
   buyerTelegramChatId?: string;
+  itemType?: 'stars' | 'nft';
+  nftId?: string;
+  nftTitle?: string;
+  nftImageUrl?: string;
+  nftUnitPriceUah?: number;
+  quantity?: number;
   recipientMode: 'self' | 'gift';
   recipientUsername: string;
   starsAmount: number;
@@ -189,13 +195,21 @@ export interface SupportTicket {
   updatedAt?: ShopTimestamp;
 }
 
-export type AppScreen = 'home' | 'buy' | 'payment' | 'orders' | 'friends' | 'profile' | 'admin';
+export type AppScreen = 'home' | 'buy' | 'nft' | 'payment' | 'orders' | 'friends' | 'profile' | 'admin';
 
 export const ORDER_STATUS_META: Record<OrderStatus, { label: string; tone: string }> = {
   awaiting_payment: { label: 'Ожидает оплату', tone: 'text-amber-300' },
   pending_review: { label: 'На проверке чека', tone: 'text-sky-300' },
-  completed: { label: 'Stars отправлены', tone: 'text-emerald-400' },
+  completed: { label: 'Выполнен', tone: 'text-emerald-400' },
   rejected: { label: 'Отклонён', tone: 'text-rose-400' },
   expired: { label: 'Время истекло', tone: 'text-slate-400' },
   cancelled: { label: 'Отменён', tone: 'text-slate-400' },
 };
+
+export function formatOrderItemSummary(order: Pick<StarOrder, 'itemType' | 'nftTitle' | 'quantity' | 'starsAmount'>): string {
+  if (order.itemType === 'nft' && order.nftTitle) {
+    const qty = order.quantity && order.quantity > 1 ? ` × ${order.quantity}` : '';
+    return `${order.nftTitle}${qty}`;
+  }
+  return `${order.starsAmount.toLocaleString('ru-RU')} ⭐`;
+}

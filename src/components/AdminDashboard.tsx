@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  formatOrderItemSummary,
   ORDER_STATUS_META,
   type AdminEconomics,
   type BlacklistEntry,
@@ -820,10 +821,10 @@ export function AdminDashboard({
                             <span className={meta.tone}>{meta.label}</span>
                           </div>
                           <div className="flex items-baseline justify-between gap-2 mt-1.5">
-                            <span className="text-sm font-mono font-semibold text-white tabular-nums">
-                              {formatStars(o.starsAmount)} · {o.recipientUsername}
+                            <span className="text-sm font-mono font-semibold text-white tabular-nums truncate">
+                              {formatOrderItemSummary(o)} · {o.recipientUsername}
                             </span>
-                            <span className="text-sm font-mono font-bold text-[#F5B731] tabular-nums">
+                            <span className="text-sm font-mono font-bold text-[#F5B731] tabular-nums shrink-0">
                               {formatUah(o.payableUah)}
                             </span>
                           </div>
@@ -856,7 +857,7 @@ export function AdminDashboard({
                             </span>
                           </div>
                           <h2 className="text-xl font-bold text-white font-mono tabular-nums mt-1">
-                            {formatStars(selectedOrder.starsAmount)} →{' '}
+                            {formatOrderItemSummary(selectedOrder)} →{' '}
                             {selectedOrder.recipientUsername}
                           </h2>
                           <p className="text-xs text-slate-400 mt-0.5">

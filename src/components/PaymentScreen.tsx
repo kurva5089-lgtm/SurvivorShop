@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import {
+  formatOrderItemSummary,
   ORDER_STATUS_META,
   type PaymentCard,
   type StarOrder,
@@ -19,7 +20,6 @@ import {
   compressReceiptImage,
   copyToClipboard,
   formatCountdown,
-  formatStars,
   formatUah,
   sha256File,
   triggerHaptic,
@@ -191,9 +191,11 @@ export function PaymentScreen({
               <h1 className="text-xl font-bold text-white">{statusMeta.label}</h1>
               <p className="text-sm text-slate-300 leading-relaxed">
                 {order.status === 'pending_review' &&
-                  'Чек принят. Администратор сверит поступление в банковском приложении и отправит Stars на ваш Telegram.'}
+                  (order.itemType === 'nft'
+                    ? 'Чек принят. Администратор сверит поступление в банковском приложении и свяжется с вами для выбора модели NFT.'
+                    : 'Чек принят. Администратор сверит поступление в банковском приложении и отправит Stars на ваш Telegram.')}
                 {order.status === 'completed' &&
-                  `Stars (${formatStars(order.starsAmount)}) успешно отправлены получателю ${order.recipientUsername}.`}
+                  `${formatOrderItemSummary(order)} успешно оформлено для получателя ${order.recipientUsername}.`}
                 {order.status === 'rejected' &&
                   `Заказ отклонён: ${order.adminNote || 'платёж не подтверждён.'}`}
                 {order.status === 'expired' &&
@@ -205,9 +207,9 @@ export function PaymentScreen({
 
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 pt-4 border-t border-white/8 text-sm">
             <div>
-              <p className="text-xs text-slate-400">Пакет</p>
+              <p className="text-xs text-slate-400">{order.itemType === 'nft' ? 'Товар' : 'Пакет'}</p>
               <p className="font-mono font-semibold text-white tabular-nums mt-0.5">
-                {formatStars(order.starsAmount)}
+                {formatOrderItemSummary(order)}
               </p>
             </div>
             <div>
@@ -225,7 +227,7 @@ export function PaymentScreen({
           {order.status === 'pending_review' && (
             <div className="pt-4 border-t border-white/8 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-400">
               <span>
-                Квитанция передана администратору в Telegram. Запустите бота, чтобы получить мгновенное уведомление о зачислении Stars.
+                Квитанция передана администратору в Telegram. Запустите бота, чтобы получить мгновенное уведомление о выполнении заказа.
               </span>
               <a
                 href="https://t.me/SurvivorShop_bot"
@@ -243,13 +245,25 @@ export function PaymentScreen({
           {/* Left: Bank Details & Anti-fraud copy fields */}
           <div className="lg:col-span-6 bg-[#121824] border border-white/8 rounded-2xl p-6 space-y-5">
             <div className="flex items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl font-bold text-white">Оплата на карту</h1>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  {order.cardBank} · {card?.cardHolder || 'Карта Украины'}
-                </p>
+              <div className="flex items-center gap-3 min-w-0">
+                {order.itemType === 'nft' && order.nftImageUrl && (
+                  <img
+                    src={order.nftImageUrl}
+                    alt={order.nftTitle || 'NFT'}
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-xl object-cover border border-white/10 shrink-0"
+                  />
+                )}
+                <div className="min-w-0">
+                  <h1 className="text-xl font-bold text-white truncate">
+                    {order.itemType === 'nft' && order.nftTitle ? order.nftTitle : 'Оплата на карту'}
+                  </h1>
+                  <p className="text-xs text-slate-400 mt-0.5 truncate">
+                    {order.cardBank} · {card?.cardHolder || 'Карта Украины'} · {order.recipientUsername}
+                  </p>
+                </div>
               </div>
-              <div className="text-right">
+              <div className="text-right shrink-0">
                 <p className="text-xs text-slate-400 flex items-center justify-end gap-1">
                   <Clock className="w-3.5 h-3.5 text-[#F5B731]" />
                   Осталось

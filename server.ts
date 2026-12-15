@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
+import { NFT_CATALOG_BY_ID } from './src/data/nftCatalog';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -253,6 +254,12 @@ interface StarOrder {
   userId: string;
   buyerEmail: string;
   buyerTelegramChatId: string;
+  itemType?: 'stars' | 'nft';
+  nftId?: string;
+  nftTitle?: string;
+  nftImageUrl?: string;
+  nftUnitPriceUah?: number;
+  quantity?: number;
   recipientMode: 'self' | 'gift';
   recipientUsername: string;
   starsAmount: number;
@@ -277,6 +284,14 @@ interface StarOrder {
   source?: 'web' | 'bot';
   createdAt: number;
   updatedAt: number;
+}
+
+function getServerOrderItemLabel(order: StarOrder): string {
+  if (order.itemType === 'nft' && order.nftTitle) {
+    const qty = order.quantity && order.quantity > 1 ? ` × ${order.quantity}` : '';
+    return `${order.nftTitle}${qty}`;
+  }
+  return `${order.starsAmount.toLocaleString('ru-RU')} ⭐`;
 }
 
 interface OrderReceipt {
@@ -1058,7 +1073,10 @@ async function resolveOrderApproval(params: {
       parse_mode: 'HTML',
       text:
         `✅ <b>Заказ ${escapeHtml(order.orderCode)} выполнен!</b>\n\n` +
-        `<b>${order.starsAmount.toLocaleString('ru-RU')} ⭐</b> отправлены на ${escapeHtml(order.recipientUsername)}.\n` +
+        `<b>${escapeHtml(getServerOrderItemLabel(order))}</b> оформлено для ${escapeHtml(order.recipientUsername)}.\n` +
+        (order.itemType === 'nft'
+          ? `Напишите в поддержку ${escapeHtml(db.settings.supportUsername)}, чтобы выбрать нужную модель NFT из коллекции!\n`
+          : '') +
         `Спасибо за покупку в Survivor Shop! Будем рады видеть тебя снова ⭐`,
       reply_markup: {
         inline_keyboard: [
@@ -1081,7 +1099,7 @@ async function resolveOrderApproval(params: {
       parse_mode: 'HTML',
       text:
         `💎 <b>Начислен реферальный бонус +${referralBonusUah.toFixed(2)} грн!</b>\n\n` +
-        `Ваш приглашённый друг завершил покупку (${order.starsAmount.toLocaleString('ru-RU')} ⭐).\n` +
+        `Ваш приглашённый друг завершил покупку (${escapeHtml(getServerOrderItemLabel(order))}).\n` +
         `Бонусы уже на внутреннем балансе — их можно списать на следующий заказ в Survivor Shop!`,
       reply_markup: {
         inline_keyboard: [
@@ -1100,7 +1118,7 @@ async function resolveOrderApproval(params: {
 
   recordBotActivity(
     'approve',
-    `Заказ ${order.orderCode} (${order.starsAmount} ⭐) подтверждён (${params.via === 'telegram' ? 'Telegram' : 'Админ-панель'})`,
+    `Заказ ${order.orderCode} (${getServerOrderItemLabel(order)}) подтверждён (${params.via === 'telegram' ? 'Telegram' : 'Админ-панель'})`,
   );
 
   return { ok: true, order, buyerNotified, referrerNotified };
@@ -1182,7 +1200,7 @@ async function forwardReceiptToAdminTelegram(params: {
   const caption =
     `🧾 <b>Новая квитанция (${sourceLabel}) на проверку</b>\n\n` +
     `• <b>Код заказа:</b> <code>${escapeHtml(order.orderCode)}</code>\n` +
-    `• <b>Пакет:</b> ${order.starsAmount.toLocaleString('ru-RU')} ⭐ (${modeLabel})\n` +
+    `• <b>${order.itemType === 'nft' ? 'Товар' : 'Пакет'}:</b> ${escapeHtml(getServerOrderItemLabel(order))} (${modeLabel})\n` +
     `• <b>Получатель:</b> ${escapeHtml(order.recipientUsername)}\n` +
     `• <b>Точная сумма:</b> <b>${order.payableUah.toFixed(2)} грн</b>` +
     (order.bonusUsedUah > 0 ? ` (+ ${order.bonusUsedUah.toFixed(2)} грн бонусами)` : '') +
@@ -1252,11 +1270,13 @@ async function sendStartWelcome(params: {
 }): Promise<TelegramApiResult> {
   const { chatId, firstName, refCode, miniAppBaseUrl } = params;
   const openUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode });
+  const nftUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode, tab: 'nft' });
   const giftUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode, tab: 'buy', mode: 'gift' });
   const friendsUrl = buildMiniAppUrl(miniAppBaseUrl, { tgChat: chatId, ref: refCode, tab: 'friends' });
 
   const inlineKeyboard: Array<Array<Record<string, unknown>>> = [
     [webAppOrCallbackBtn('⭐ Открыть магазин (Мини-апп)', openUrl, 'buy_in_bot:self')],
+    [webAppOrCallbackBtn('🎨 NFT-маркет (108 коллекций)', nftUrl, 'buy_in_bot:self')],
     [
       webAppOrCallbackBtn('🎁 Купить в подарок', giftUrl, 'buy_in_bot:gift'),
       webAppOrCallbackBtn('👥 Рефералка 2%', friendsUrl, 'show_ref'),
@@ -2754,6 +2774,9 @@ async function startServer() {
     }
 
     const body = req.body as {
+      itemType?: 'stars' | 'nft';
+      nftId?: string;
+      quantity?: number;
       starsAmount?: number;
       recipientMode?: 'self' | 'gift';
       recipientUsername?: string;
@@ -2761,20 +2784,10 @@ async function startServer() {
       useBonusBalance?: boolean;
     };
 
-    const starsAmount = Math.round(Number(body.starsAmount || 0));
+    const itemType: 'stars' | 'nft' = body.itemType === 'nft' ? 'nft' : 'stars';
     const recipientMode: 'self' | 'gift' = body.recipientMode === 'gift' ? 'gift' : 'self';
     const recipientUsername = normalizeTgUsername(String(body.recipientUsername || ''));
 
-    if (starsAmount < 50 || starsAmount > 50000) {
-      res.status(400).json({ error: 'Укажите количество от 50 до 50 000 ⭐.' });
-      return;
-    }
-    if (user.completedOrdersCount === 0 && starsAmount > db.settings.newUserMaxStars) {
-      res.status(400).json({
-        error: `Лимит первого заказа для новых пользователей — до ${db.settings.newUserMaxStars} ⭐.`,
-      });
-      return;
-    }
     if (!isValidTgUsername(recipientUsername)) {
       res.status(400).json({ error: 'Введите корректный Telegram @username получателя.' });
       return;
@@ -2791,9 +2804,46 @@ async function startServer() {
       return;
     }
 
-    const discountPercent = computeVolumeDiscount(starsAmount, db.settings.volumeDiscounts);
-    const rawPrice = round2(starsAmount * db.settings.pricePerStarUah);
-    const baseTotalUah = round2(rawPrice * (1 - discountPercent / 100));
+    let starsAmount = 0;
+    let discountPercent = 0;
+    let baseTotalUah = 0;
+    let nftId: string | undefined;
+    let nftTitle: string | undefined;
+    let nftImageUrl: string | undefined;
+    let nftUnitPriceUah: number | undefined;
+    let quantity: number | undefined;
+
+    if (itemType === 'nft') {
+      const requestedNftId = String(body.nftId || '').trim();
+      const catalogItem = NFT_CATALOG_BY_ID[requestedNftId];
+      if (!catalogItem) {
+        res.status(400).json({ error: 'Выбранный NFT не найден в каталоге.' });
+        return;
+      }
+      const qty = Math.max(1, Math.min(10, Math.round(Number(body.quantity || 1))));
+      nftId = catalogItem.id;
+      nftTitle = catalogItem.title;
+      nftImageUrl = catalogItem.imageUrl;
+      nftUnitPriceUah = catalogItem.priceUah;
+      quantity = qty;
+      baseTotalUah = round2(catalogItem.priceUah * qty);
+    } else {
+      starsAmount = Math.round(Number(body.starsAmount || 0));
+      if (starsAmount < 50 || starsAmount > 50000) {
+        res.status(400).json({ error: 'Укажите количество от 50 до 50 000 ⭐.' });
+        return;
+      }
+      if (user.completedOrdersCount === 0 && starsAmount > db.settings.newUserMaxStars) {
+        res.status(400).json({
+          error: `Лимит первого заказа для новых пользователей — до ${db.settings.newUserMaxStars} ⭐.`,
+        });
+        return;
+      }
+      discountPercent = computeVolumeDiscount(starsAmount, db.settings.volumeDiscounts);
+      const rawPrice = round2(starsAmount * db.settings.pricePerStarUah);
+      baseTotalUah = round2(rawPrice * (1 - discountPercent / 100));
+    }
+
     const bonusUsedUah =
       body.useBonusBalance && user.bonusBalanceUah > 0
         ? round2(Math.min(user.bonusBalanceUah, baseTotalUah))
@@ -2821,10 +2871,16 @@ async function startServer() {
       userId: uid,
       buyerEmail: user.telegramUsername || user.displayName,
       buyerTelegramChatId: user.telegramChatId || '',
+      itemType,
+      nftId,
+      nftTitle,
+      nftImageUrl,
+      nftUnitPriceUah,
+      quantity,
       recipientMode,
       recipientUsername,
       starsAmount,
-      pricePerStarUah: db.settings.pricePerStarUah,
+      pricePerStarUah: itemType === 'stars' ? db.settings.pricePerStarUah : 0,
       discountPercent,
       baseTotalUah,
       bonusUsedUah,
@@ -2946,7 +3002,7 @@ async function startServer() {
           parse_mode: 'HTML',
           text:
             `🧾 <b>Чек по заказу ${escapeHtml(order.orderCode)} принят!</b>\n\n` +
-            `Администратор проверит перевод <b>${order.payableUah.toFixed(2)} грн</b> и отправит <b>${order.starsAmount.toLocaleString('ru-RU')} ⭐</b> на ${escapeHtml(order.recipientUsername)}.`,
+            `Администратор проверит перевод <b>${order.payableUah.toFixed(2)} грн</b> и оформит <b>${escapeHtml(getServerOrderItemLabel(order))}</b> для ${escapeHtml(order.recipientUsername)}.`,
         });
       }
     }

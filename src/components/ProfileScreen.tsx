@@ -21,6 +21,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import {
+  formatOrderItemSummary,
   ORDER_STATUS_META,
   type AppScreen,
   type BroadcastMessage,
@@ -31,7 +32,6 @@ import {
 } from '../types/shop';
 import {
   copyToClipboard,
-  formatStars,
   formatTimestamp,
   formatUah,
   triggerHaptic,
@@ -409,12 +409,23 @@ export function ProfileScreen({
                   className="w-full text-left p-4 hover:bg-white/[0.02] flex items-center justify-between gap-3 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-[#0B0F17] border border-white/8 flex items-center justify-center shrink-0">
-                      <Package className="w-4 h-4 text-slate-400" />
-                    </div>
+                    {ord.itemType === 'nft' && ord.nftImageUrl ? (
+                      <img
+                        src={ord.nftImageUrl}
+                        alt={ord.nftTitle || 'NFT'}
+                        referrerPolicy="no-referrer"
+                        className="w-10 h-10 rounded-xl object-cover border border-white/10 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 rounded-xl bg-[#0B0F17] border border-white/8 flex items-center justify-center shrink-0">
+                        <Package className="w-4 h-4 text-slate-400" />
+                      </div>
+                    )}
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-white truncate">
-                        Telegram Stars · {formatStars(ord.starsAmount)} · {ord.recipientUsername}
+                        {ord.itemType === 'nft'
+                          ? `${formatOrderItemSummary(ord)} · ${ord.recipientUsername}`
+                          : `Telegram Stars · ${formatOrderItemSummary(ord)} · ${ord.recipientUsername}`}
                       </p>
                       <p className="text-xs text-slate-400 mt-0.5">
                         {formatTimestamp(ord.createdAt)} · <span className={meta.tone}>{meta.label}</span>

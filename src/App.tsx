@@ -7,8 +7,8 @@ import {
   Send,
   Shield,
   ShoppingBag,
+  Sparkles,
   User as UserIcon,
-  Users,
   X,
 } from 'lucide-react';
 import {
@@ -40,6 +40,7 @@ import { PaymentScreen } from './components/PaymentScreen';
 import { OrdersScreen } from './components/OrdersScreen';
 import { FriendsScreen } from './components/FriendsScreen';
 import { ProfileScreen } from './components/ProfileScreen';
+import { NftMarketScreen } from './components/NftMarketScreen';
 import { AdminDashboard } from './components/AdminDashboard';
 
 function SurvivorShopApp() {
@@ -59,6 +60,7 @@ function SurvivorShopApp() {
   const [screen, setScreen] = useState<AppScreen>('home');
   const [buyPresetStars, setBuyPresetStars] = useState<number>(100);
   const [buyPresetMode, setBuyPresetMode] = useState<'self' | 'gift'>('self');
+  const [nftPresetId, setNftPresetId] = useState<string>('');
   const [activeOrderId, setActiveOrderId] = useState<string>('');
   const [pendingRefCode, setPendingRefCode] = useState<string>('');
   const [tgHintChatId, setTgHintChatId] = useState<string>('');
@@ -129,7 +131,7 @@ function SurvivorShopApp() {
       const tabFromUrl = urlParams.get('tab') as AppScreen | null;
       if (
         tabFromUrl &&
-        ['home', 'buy', 'orders', 'friends', 'profile', 'admin'].includes(tabFromUrl) &&
+        ['home', 'buy', 'nft', 'orders', 'friends', 'profile', 'admin'].includes(tabFromUrl) &&
         active
       ) {
         setScreen(tabFromUrl);
@@ -302,11 +304,17 @@ function SurvivorShopApp() {
     await refreshAll();
   };
 
+  const handleSelectNft = (nftId: string) => {
+    setNftPresetId(nftId);
+    setScreen('nft');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const navItems: { key: AppScreen; label: string; icon: typeof Home }[] = [
     { key: 'home', label: 'Главная', icon: Home },
-    { key: 'buy', label: 'Купить', icon: ShoppingBag },
+    { key: 'buy', label: 'Звёзды', icon: ShoppingBag },
+    { key: 'nft', label: 'NFT', icon: Sparkles },
     { key: 'orders', label: 'Заказы', icon: ReceiptText },
-    { key: 'friends', label: 'Друзья', icon: Users },
     { key: 'profile', label: 'Профиль', icon: UserIcon },
   ];
 
@@ -358,12 +366,17 @@ function SurvivorShopApp() {
           >
             {navItems.map((item) => {
               const isCurrent =
-                screen === item.key || (screen === 'payment' && item.key === 'orders');
+                screen === item.key ||
+                (screen === 'payment' && item.key === 'orders') ||
+                (screen === 'friends' && item.key === 'profile');
               return (
                 <button
                   key={item.key}
                   type="button"
-                  onClick={() => setScreen(item.key)}
+                  onClick={() => {
+                    if (item.key === 'nft') setNftPresetId('');
+                    setScreen(item.key);
+                  }}
                   className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     isCurrent
                       ? 'text-[#F5B731] underline underline-offset-8 decoration-2'
@@ -408,6 +421,7 @@ function SurvivorShopApp() {
                 isSignedIn={Boolean(profile)}
                 onSignIn={() => openAuthModal('telegram')}
                 onSelectPackage={handleSelectPackage}
+                onSelectNft={handleSelectNft}
                 onOpenOrder={handleOpenOrder}
                 onNavigate={setScreen}
               />
@@ -420,6 +434,18 @@ function SurvivorShopApp() {
                 profile={profile}
                 initialStars={buyPresetStars}
                 initialMode={buyPresetMode}
+                isSignedIn={Boolean(profile)}
+                onSignIn={() => openAuthModal('telegram')}
+                onOrderCreated={handleOrderCreated}
+              />
+            )}
+
+            {screen === 'nft' && (
+              <NftMarketScreen
+                settings={settings}
+                cards={cards}
+                profile={profile}
+                initialNftId={nftPresetId}
                 isSignedIn={Boolean(profile)}
                 onSignIn={() => openAuthModal('telegram')}
                 onOrderCreated={handleOrderCreated}
@@ -719,13 +745,16 @@ function SurvivorShopApp() {
           {navItems.map((item) => {
             const Icon = item.icon;
             const active =
-              screen === item.key || (screen === 'payment' && item.key === 'orders');
+              screen === item.key ||
+              (screen === 'payment' && item.key === 'orders') ||
+              (screen === 'friends' && item.key === 'profile');
             return (
               <button
                 key={item.key}
                 type="button"
                 onClick={() => {
                   triggerHaptic('light');
+                  if (item.key === 'nft') setNftPresetId('');
                   setScreen(item.key);
                 }}
                 className={`min-h-[44px] flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${

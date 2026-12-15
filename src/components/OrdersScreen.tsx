@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, Clock, Receipt, RefreshCw, ShoppingBag } from 'lucide-react';
 import {
+  formatOrderItemSummary,
   ORDER_STATUS_META,
   type OrderStatus,
   type StarOrder,
 } from '../types/shop';
-import { formatStars, formatTimestamp, formatUah } from '../lib/utils';
+import { formatTimestamp, formatUah } from '../lib/utils';
 
 interface OrdersScreenProps {
   orders: StarOrder[];
@@ -163,28 +164,38 @@ export function OrdersScreen({
                 onClick={() => onOpenOrder(order)}
                 className="w-full text-left p-5 hover:bg-white/[0.03] transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4 cursor-pointer"
               >
-                <div className="space-y-1.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                    <span className="font-mono text-white font-semibold">{order.orderCode}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className={`font-medium ${meta.tone}`}>{meta.label}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatTimestamp(order.createdAt)}</span>
-                  </div>
-
-                  <p className="text-base font-bold text-white font-mono tabular-nums">
-                    {formatStars(order.starsAmount)}{' '}
-                    <span className="text-sm font-normal text-slate-400">
-                      → {order.recipientUsername}{' '}
-                      {order.recipientMode === 'gift' ? '(подарок)' : '(себе)'}
-                    </span>
-                  </p>
-
-                  {order.adminNote && (
-                    <p className="text-xs text-slate-400 truncate max-w-xl">
-                      Ответ админа: {order.adminNote}
-                    </p>
+                <div className="flex items-center gap-3.5 min-w-0">
+                  {order.itemType === 'nft' && order.nftImageUrl && (
+                    <img
+                      src={order.nftImageUrl}
+                      alt={order.nftTitle || 'NFT'}
+                      referrerPolicy="no-referrer"
+                      className="w-12 h-12 rounded-xl object-cover border border-white/10 shrink-0"
+                    />
                   )}
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                      <span className="font-mono text-white font-semibold">{order.orderCode}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className={`font-medium ${meta.tone}`}>{meta.label}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{formatTimestamp(order.createdAt)}</span>
+                    </div>
+
+                    <p className="text-base font-bold text-white font-mono tabular-nums truncate">
+                      {formatOrderItemSummary(order)}{' '}
+                      <span className="text-sm font-normal text-slate-400">
+                        → {order.recipientUsername}{' '}
+                        {order.recipientMode === 'gift' ? '(подарок)' : '(себе)'}
+                      </span>
+                    </p>
+
+                    {order.adminNote && (
+                      <p className="text-xs text-slate-400 truncate max-w-xl">
+                        Ответ админа: {order.adminNote}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div className="flex sm:flex-col items-center sm:items-end justify-between gap-1 shrink-0">
