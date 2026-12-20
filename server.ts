@@ -1148,6 +1148,77 @@ interface TelegramApiResult {
   description?: string;
 }
 
+function stripHtmlTags(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&');
+}
+
+function formatUahCompact(n: number): string {
+  return Number.isInteger(n) ? `${n}₴` : `${n.toFixed(2)}₴`;
+}
+
+function resolveBuyerUsernameAndId(params: {
+  order?: StarOrder;
+  buyerProfile?: { telegramUsername?: string; telegramChatId?: string; displayName?: string };
+  buyerLabel?: string;
+  explicitChatId?: string;
+}): { usernameText: string; idText: string } {
+  const { order, buyerProfile, buyerLabel, explicitChatId } = params;
+  const rawLabel = (buyerLabel || '').replace(/\s*\(ID\s*[0-9-]+\)\s*$/i, '').trim();
+  const candidates = [
+    buyerProfile?.telegramUsername || '',
+    rawLabel,
+    order?.buyerEmail || '',
+  ];
+  let usernameText = '';
+  for (const cand of candidates) {
+    const cleaned = cand.trim();
+    if (!cleaned || cleaned.includes('@gmail.') || cleaned.includes(' ')) continue;
+    const normalized = normalizeTgUsername(cleaned);
+    if (isValidTgUsername(normalized)) {
+      usernameText = normalized;
+      break;
+    }
+  }
+  if (!usernameText) {
+    const fallbackName = rawLabel || buyerProfile?.displayName || order?.buyerEmail || '';
+    usernameText = fallbackName ? fallbackName.slice(0, 64) : 'не вказано';
+  }
+
+  const idCandidate = (
+    explicitChatId ||
+    order?.buyerTelegramChatId ||
+    buyerProfile?.telegramChatId ||
+    ''
+  ).trim();
+  const idText = isValidTargetChatId(idCandidate) ? idCandidate : 'не вказано';
+  return { usernameText, idText };
+}
+
+function buildOrderReceiptItemLines(order: StarOrder): string[] {
+  const lines: string[] = [];
+  const qty = Math.max(1, order.quantity || 1);
+  if (order.itemType === 'nft' && order.nftTitle) {
+    lines.push(`• ${escapeHtml(order.nftTitle)} x${qty} — ${formatUahCompact(order.baseTotalUah)}`);
+  } else if (order.itemType === 'service' && order.serviceTitle) {
+    lines.push(`• ${escapeHtml(order.serviceTitle)} x${qty} — ${formatUahCompact(order.baseTotalUah)}`);
+  } else {
+    const label = `${order.starsAmount.toLocaleString('ru-RU')} ⭐`;
+    lines.push(`• ${escapeHtml(label)} — ${formatUahCompact(order.baseTotalUah)}`);
+  }
+  if (order.bonusUsedUah > 0) {
+    lines.push(`• Бонуси — -${formatUahCompact(order.bonusUsedUah)}`);
+  }
+  if (order.uniqueKopecks > 0) {
+    lines.push(`• Копійки звірки — +${formatUahCompact(order.uniqueKopecks)}`);
+  }
+  return lines;
+}
+
 async function callTelegramJson(
   method: string,
   payload: Record<string, unknown>,
@@ -1157,12 +1228,14 @@ async function callTelegramJson(
   if (!token) {
     return { ok: false, description: 'TELEGRAM_BOT_TOKEN не задан в Secrets.' };
   }
+  const timeoutCtrl = signal ? null : new AbortController();
+  const timeoutId = timeoutCtrl ? setTimeout(() => timeoutCtrl.abort(), 10000) : null;
   try {
     const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal,
+      signal: signal || timeoutCtrl?.signal,
     });
     const text = await response.text();
     try {
@@ -1171,7 +1244,17 @@ async function callTelegramJson(
       return { ok: false, description: `HTTP ${response.status}: ${text.slice(0, 140)}` };
     }
   } catch (err) {
-    return { ok: false, description: err instanceof Error ? err.message : 'Telegram network error' };
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      description: isAbort
+        ? 'Telegram API timeout (10s)'
+        : err instanceof Error
+          ? err.message
+          : 'Telegram network error',
+    };
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
@@ -1181,17 +1264,22 @@ async function sendTelegramPhotoBuffer(params: {
   filename: string;
   mimeType: string;
   caption: string;
+  parseMode?: 'HTML' | null;
   replyMarkup?: Record<string, unknown>;
 }): Promise<TelegramApiResult> {
   const token = getBotToken();
   if (!token) {
     return { ok: false, description: 'TELEGRAM_BOT_TOKEN не задан в Secrets.' };
   }
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12000);
   try {
     const form = new FormData();
     form.append('chat_id', params.chatId);
     form.append('caption', params.caption.slice(0, 1020));
-    form.append('parse_mode', 'HTML');
+    if (params.parseMode !== null) {
+      form.append('parse_mode', params.parseMode || 'HTML');
+    }
     if (params.replyMarkup) {
       form.append('reply_markup', JSON.stringify(params.replyMarkup));
     }
@@ -1201,6 +1289,7 @@ async function sendTelegramPhotoBuffer(params: {
     const response = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
       method: 'POST',
       body: form,
+      signal: controller.signal,
     });
     const text = await response.text();
     try {
@@ -1209,7 +1298,17 @@ async function sendTelegramPhotoBuffer(params: {
       return { ok: false, description: `HTTP ${response.status}: ${text.slice(0, 140)}` };
     }
   } catch (err) {
-    return { ok: false, description: err instanceof Error ? err.message : 'Telegram photo upload error' };
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      description: isAbort
+        ? 'Telegram photo upload timeout (12s)'
+        : err instanceof Error
+          ? err.message
+          : 'Telegram photo upload error',
+    };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -1258,6 +1357,12 @@ let pollingOffset = 0;
 let pollingAbortController: AbortController | null = null;
 let lastPollingError = '';
 let lastPollingOkAtMs = 0;
+let lastReceiptForwardDiag: { atMs: number; ok: boolean; orderCode: string; error: string } = {
+  atMs: 0,
+  ok: true,
+  orderCode: '',
+  error: '',
+};
 
 const RE_ENGAGEMENT_TEMPLATES = [
   (name: string) =>
@@ -1523,28 +1628,54 @@ async function sendReceiptCardToChat(params: {
     isDocument,
   } = params;
 
+  const plainCaption = stripHtmlTags(caption).slice(0, 1020);
+  const safeBaseMarkup =
+    Array.isArray((baseApproveKeyboard as { inline_keyboard?: unknown[] }).inline_keyboard) &&
+    (baseApproveKeyboard as { inline_keyboard: unknown[] }).inline_keyboard.length > 0
+      ? baseApproveKeyboard
+      : undefined;
+
   if (telegramFileId) {
-    const first = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
+    const mediaMethod = isDocument ? 'sendDocument' : 'sendPhoto';
+    const mediaKey = isDocument ? 'document' : 'photo';
+    const first = await callTelegramJson(mediaMethod, {
       chat_id: targetChatId,
-      [isDocument ? 'document' : 'photo']: telegramFileId,
-      caption,
+      [mediaKey]: telegramFileId,
+      caption: caption.slice(0, 1020),
       parse_mode: 'HTML',
       reply_markup: replyMarkup,
     });
     if (first.ok) return first;
-    const retry = await callTelegramJson(isDocument ? 'sendDocument' : 'sendPhoto', {
+
+    const retryHtml = await callTelegramJson(mediaMethod, {
       chat_id: targetChatId,
-      [isDocument ? 'document' : 'photo']: telegramFileId,
-      caption,
+      [mediaKey]: telegramFileId,
+      caption: caption.slice(0, 1020),
       parse_mode: 'HTML',
-      reply_markup: baseApproveKeyboard,
+      ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
     });
-    if (retry.ok) return retry;
-    return callTelegramJson('sendMessage', {
+    if (retryHtml.ok) return retryHtml;
+
+    const retryPlain = await callTelegramJson(mediaMethod, {
+      chat_id: targetChatId,
+      [mediaKey]: telegramFileId,
+      caption: plainCaption,
+      ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
+    });
+    if (retryPlain.ok) return retryPlain;
+
+    const msgHtml = await callTelegramJson('sendMessage', {
       chat_id: targetChatId,
       text: caption,
       parse_mode: 'HTML',
-      reply_markup: baseApproveKeyboard,
+      ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
+    });
+    if (msgHtml.ok) return msgHtml;
+
+    return callTelegramJson('sendMessage', {
+      chat_id: targetChatId,
+      text: stripHtmlTags(caption),
+      ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
     });
   }
 
@@ -1554,29 +1685,52 @@ async function sendReceiptCardToChat(params: {
     const ext = dataUriMatch[1] === 'jpeg' || dataUriMatch[1] === 'jpg' ? 'jpg' : dataUriMatch[1];
     const mimeType = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
     const buffer = Buffer.from(dataUriMatch[2], 'base64');
+
     const first = await sendTelegramPhotoBuffer({
       chatId: targetChatId,
       buffer,
       filename: `receipt-${orderCode}.${ext}`,
       mimeType,
       caption,
+      parseMode: 'HTML',
       replyMarkup,
     });
     if (first.ok) return first;
-    const retry = await sendTelegramPhotoBuffer({
+
+    const retryHtml = await sendTelegramPhotoBuffer({
       chatId: targetChatId,
       buffer,
       filename: `receipt-${orderCode}.${ext}`,
       mimeType,
       caption,
-      replyMarkup: baseApproveKeyboard,
+      parseMode: 'HTML',
+      replyMarkup: safeBaseMarkup,
     });
-    if (retry.ok) return retry;
-    return callTelegramJson('sendMessage', {
+    if (retryHtml.ok) return retryHtml;
+
+    const retryPlain = await sendTelegramPhotoBuffer({
+      chatId: targetChatId,
+      buffer,
+      filename: `receipt-${orderCode}.${ext}`,
+      mimeType,
+      caption: plainCaption,
+      parseMode: null,
+      replyMarkup: safeBaseMarkup,
+    });
+    if (retryPlain.ok) return retryPlain;
+
+    const msgHtml = await callTelegramJson('sendMessage', {
       chat_id: targetChatId,
       text: caption,
       parse_mode: 'HTML',
-      reply_markup: baseApproveKeyboard,
+      ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
+    });
+    if (msgHtml.ok) return msgHtml;
+
+    return callTelegramJson('sendMessage', {
+      chat_id: targetChatId,
+      text: stripHtmlTags(caption),
+      ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
     });
   }
 
@@ -1587,11 +1741,19 @@ async function sendReceiptCardToChat(params: {
     reply_markup: replyMarkup,
   });
   if (msgFirst.ok) return msgFirst;
-  return callTelegramJson('sendMessage', {
+
+  const msgBase = await callTelegramJson('sendMessage', {
     chat_id: targetChatId,
     text: caption,
     parse_mode: 'HTML',
-    reply_markup: baseApproveKeyboard,
+    ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
+  });
+  if (msgBase.ok) return msgBase;
+
+  return callTelegramJson('sendMessage', {
+    chat_id: targetChatId,
+    text: stripHtmlTags(caption),
+    ...(safeBaseMarkup ? { reply_markup: safeBaseMarkup } : {}),
   });
 }
 
@@ -1613,27 +1775,30 @@ async function forwardReceiptToAdminTelegram(params: {
     miniAppBaseUrl,
     overrideTargetChatId,
   } = params;
-  const modeLabel = order.recipientMode === 'gift' ? 'В подарок 🎁' : 'Себе';
-  const sourceLabel = order.source === 'bot' ? 'ИЗ БОТА' : 'ИЗ МИНИ-АППА';
+
   const buyerProfile = db.users[order.userId];
-  const buyerChatId = order.buyerTelegramChatId || buyerProfile?.telegramChatId || '';
-  const buyerContact = isValidChatId(buyerChatId)
-    ? `<a href="tg://user?id=${escapeHtml(buyerChatId)}">${escapeHtml(buyerLabel)}</a> (ID <code>${escapeHtml(buyerChatId)}</code>)`
-    : escapeHtml(buyerLabel);
+  const { usernameText, idText } = resolveBuyerUsernameAndId({
+    order,
+    buyerProfile,
+    buyerLabel,
+  });
+  const modeLine = order.recipientMode === 'gift' ? '🎁 <b>Подарунок</b>' : '📦 <b>Для себе</b>';
+  const itemLines = buildOrderReceiptItemLines(order).join('\n');
+  const safeNote = order.receiptNote ? order.receiptNote.trim().slice(0, 160) : '';
 
   const caption =
-    `🧾 <b>Новая квитанция (${sourceLabel}) на проверку</b>\n\n` +
-    `• <b>Код заказа:</b> <code>${escapeHtml(order.orderCode)}</code>\n` +
-    `• <b>${order.itemType === 'nft' ? 'Товар' : order.itemType === 'service' ? 'Услуга' : 'Пакет'}:</b> ${escapeHtml(getServerOrderItemLabel(order))} (${modeLabel})\n` +
-    `• <b>Получатель:</b> ${escapeHtml(order.recipientUsername)}\n` +
-    (order.serviceTargetUrl ? `• <b>Цель/ссылка:</b> ${escapeHtml(order.serviceTargetUrl)}\n` : '') +
-    `• <b>Точная сумма:</b> <b>${order.payableUah.toFixed(2)} грн</b>` +
-    (order.bonusUsedUah > 0 ? ` (+ ${order.bonusUsedUah.toFixed(2)} грн бонусами)` : '') +
-    `\n• <b>Банк / карта:</b> ${escapeHtml(order.cardBank)} (${escapeHtml(order.cardNumberMasked)})\n` +
-    `• <b>Покупатель:</b> ${buyerContact}\n` +
-    (order.receiptHash ? `• <b>SHA-256:</b> <code>${escapeHtml(order.receiptHash.slice(0, 16))}…</code>\n` : '') +
-    (order.receiptNote ? `• <b>Комментарий:</b> ${escapeHtml(order.receiptNote)}\n` : '') +
-    `\n⚠️ Сверьте поступление в банке и нажмите кнопку ниже.`;
+    `🛒 <b>Нове замовлення Survivor Shop</b>\n\n` +
+    `👤 <b>Юз:</b> ${escapeHtml(usernameText)}\n` +
+    `🆔 <b>ID:</b> <code>${escapeHtml(idText)}</code>\n` +
+    `${modeLine}\n` +
+    `🎯 <b>Отримувач:</b> ${escapeHtml(order.recipientUsername)}\n` +
+    (order.serviceTargetUrl ? `🔗 <b>Посилання:</b> ${escapeHtml(order.serviceTargetUrl.slice(0, 160))}\n` : '') +
+    `\n📋 <b>Замовлення:</b>\n` +
+    `${itemLines}\n` +
+    `• Банк: ${escapeHtml(order.cardBank)} (${escapeHtml(order.cardNumberMasked)})\n` +
+    `• Код: <code>${escapeHtml(order.orderCode)}</code>\n` +
+    (safeNote ? `💬 <b>Коментар:</b> ${escapeHtml(safeNote)}\n` : '') +
+    `\n💰 <b>Разом: ${formatUahCompact(order.payableUah)}</b>`;
 
   const baseApproveKeyboard = {
     inline_keyboard: [
@@ -1672,9 +1837,20 @@ async function forwardReceiptToAdminTelegram(params: {
       telegramFileId,
       isDocument,
     });
-    if (res.ok) anyOk = true;
+    if (res.ok) {
+      anyOk = true;
+    } else {
+      console.error('[receipt-forward]', order.orderCode, targetChatId, res.description || 'unknown error');
+    }
     lastResult = res;
   }
+
+  lastReceiptForwardDiag = {
+    atMs: Date.now(),
+    ok: anyOk,
+    orderCode: order.orderCode,
+    error: anyOk ? '' : (lastResult.description || 'Не удалось доставить квитанцию в Telegram.'),
+  };
 
   return anyOk ? { ok: true, result: lastResult.result } : lastResult;
 }
@@ -2616,12 +2792,18 @@ async function processTelegramUpdate(update: TelegramUpdate, miniAppBaseUrl: str
     // Even if user has no open awaiting_payment order in DB, forward their screenshot directly to Admin chat
     // so no customer payment receipt is ever dropped.
     if (!targetOrderId) {
-      const buyerLabel = username || firstName;
+      const { usernameText, idText } = resolveBuyerUsernameAndId({
+        buyerProfile: user,
+        buyerLabel: username || firstName,
+        explicitChatId: chatId,
+      });
+      const buyerLabel = usernameText;
       const directCaption =
-        `🧾 <b>Квитанция в чат бота от пользователя</b>\n\n` +
-        `• <b>Покупатель:</b> <a href="tg://user?id=${escapeHtml(chatId)}">${escapeHtml(buyerLabel)}</a> (ID <code>${escapeHtml(chatId)}</code>)\n` +
-        (captionText ? `• <b>Комментарий / код:</b> ${escapeHtml(captionText.slice(0, 300))}\n` : '') +
-        `\nℹ️ Активный заказ в базе не найден — проверьте перевод вручную и свяжитесь с клиентом.`;
+        `🛒 <b>Квитанція Survivor Shop (у чаті бота)</b>\n\n` +
+        `👤 <b>Юз:</b> ${escapeHtml(usernameText)}\n` +
+        `🆔 <b>ID:</b> <code>${escapeHtml(idText)}</code>\n` +
+        (captionText ? `💬 <b>Коментар / код:</b> ${escapeHtml(captionText.slice(0, 240))}\n` : '') +
+        `\nℹ️ Активне замовлення в базі не знайдено — звірте переказ вручну.`;
 
       const directMarkup = {
         inline_keyboard: [
@@ -3608,12 +3790,12 @@ export function createExpressApp(): express.Express {
     await flushDbToCloud();
 
     if (payableUah === 0 && getBotToken()) {
-      await ensureVercelWebhookIfNeeded(req);
       await forwardReceiptToAdminTelegram({
         order,
         buyerLabel: user.telegramUsername || user.displayName,
         miniAppBaseUrl: getMiniAppUrl(req),
       });
+      void ensureVercelWebhookIfNeeded(req);
     }
 
     res.json({ order });
@@ -3835,7 +4017,6 @@ export function createExpressApp(): express.Express {
     let adminForwardError = '';
 
     if (getBotToken()) {
-      await ensureVercelWebhookIfNeeded(req);
       try {
         const fwdRes = await forwardReceiptToAdminTelegram({
           order,
@@ -3849,7 +4030,15 @@ export function createExpressApp(): express.Express {
         }
       } catch (err) {
         adminForwardError = err instanceof Error ? err.message : 'Ошибка отправки в Telegram.';
+        lastReceiptForwardDiag = {
+          atMs: Date.now(),
+          ok: false,
+          orderCode: order.orderCode,
+          error: adminForwardError,
+        };
+        console.error('[receipt-forward]', order.orderCode, adminForwardError);
       }
+      void ensureVercelWebhookIfNeeded(req);
 
       const buyerChat = order.buyerTelegramChatId || user?.telegramChatId || '';
       if (isValidChatId(buyerChat)) {
@@ -3999,7 +4188,6 @@ export function createExpressApp(): express.Express {
         res.status(404).json({ error: 'Заказ не найден.' });
         return;
       }
-      await ensureVercelWebhookIfNeeded(req);
       const receipt = await fetchReceiptFromCloud(order.id);
       const buyer = db.users[order.userId];
       const fwdRes = await forwardReceiptToAdminTelegram({
@@ -4008,6 +4196,7 @@ export function createExpressApp(): express.Express {
         previewDataUrl: receipt?.previewDataUrl,
         miniAppBaseUrl: getMiniAppUrl(req),
       });
+      void ensureVercelWebhookIfNeeded(req);
       if (!fwdRes.ok) {
         res.status(502).json({
           error: fwdRes.description || 'Не удалось отправить квитанцию в чат бота. Нажмите /start в @SurvivorShop_bot.',
@@ -4247,6 +4436,9 @@ export function createExpressApp(): express.Express {
         webhookUrl: '',
         pendingUpdateCount: 0,
         cachedSubscribers,
+        lastReceiptError: lastReceiptForwardDiag.ok ? '' : lastReceiptForwardDiag.error,
+        lastReceiptForwardAtMs: lastReceiptForwardDiag.atMs,
+        lastReceiptForwardOrderCode: lastReceiptForwardDiag.orderCode,
       });
       return;
     }
@@ -4281,6 +4473,9 @@ export function createExpressApp(): express.Express {
         pendingUpdateCount: wh.pending_update_count || 0,
         lastWebhookError: wh.last_error_message || '',
         cachedSubscribers,
+        lastReceiptError: lastReceiptForwardDiag.ok ? '' : lastReceiptForwardDiag.error,
+        lastReceiptForwardAtMs: lastReceiptForwardDiag.atMs,
+        lastReceiptForwardOrderCode: lastReceiptForwardDiag.orderCode,
       });
     } catch (err) {
       console.error('Failed fetching Telegram status:', err);

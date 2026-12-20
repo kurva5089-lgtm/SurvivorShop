@@ -56,6 +56,7 @@ export function PaymentScreen({
   const [checkingStatus, setCheckingStatus] = useState<boolean>(false);
   const [checkNotice, setCheckNotice] = useState<string>('');
   const [forwardedToAdmin, setForwardedToAdmin] = useState<boolean | null>(null);
+  const [forwardError, setForwardError] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const expiredTriggeredRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -143,6 +144,7 @@ export function PaymentScreen({
         buyerTelegramChatId: buyerTelegramChatId || order.buyerTelegramChatId,
       });
       setForwardedToAdmin(result.forwardedToAdmin);
+      setForwardError(result.forwardedToAdmin ? '' : (result.adminForwardError || ''));
       setCheckNotice('');
       triggerHaptic('success');
       await onOrderUpdated(result.order);
@@ -247,10 +249,12 @@ export function PaymentScreen({
               />
               <div className="min-w-0 text-xs space-y-0.5">
                 <p className="text-amber-300 font-semibold">Статус: В ожидании на проверку</p>
-                <p className="text-slate-400 truncate">
+                <p className="text-slate-400">
                   {forwardedToAdmin === true
                     ? 'Скриншот чека передан администратору в Telegram.'
-                    : 'Чек сохранён и ожидает проверки администратором.'}
+                    : forwardError
+                      ? `В ожидании на проверку · Бот не доставил: ${forwardError}`
+                      : 'Чек сохранён и ожидает проверки администратором.'}
                 </p>
               </div>
             </div>
@@ -288,7 +292,7 @@ export function PaymentScreen({
 
               <p className="text-xs text-slate-400 leading-relaxed">
                 {forwardedToAdmin === false
-                  ? 'Квитанция находится в ожидании на проверку. Чтобы ускорить сверку, вы также можете отправить скриншот чека администратору @SurvivorKlan или в бота @SurvivorShop_bot.'
+                  ? `Квитанция находится в ожидании на проверку${forwardError ? ` (причина недоставки в бот: ${forwardError})` : ''}. Чтобы ускорить сверку, вы также можете отправить скриншот чека администратору @SurvivorKlan или в бота @SurvivorShop_bot.`
                   : 'Квитанция в ожидании на проверку. Если проверка задерживается, нажмите «Проверить статус» или продублируйте чек администратору в Telegram.'}
               </p>
 

@@ -704,7 +704,7 @@ export async function submitOrderReceipt(params: {
     });
     return {
       order: res.order,
-      forwardedToAdmin: res.forwardedToAdmin ?? true,
+      forwardedToAdmin: Boolean(res.forwardedToAdmin),
       adminForwardError: res.adminForwardError,
     };
   } catch (err) {
