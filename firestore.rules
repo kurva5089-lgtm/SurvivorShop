@@ -154,7 +154,11 @@ service cloud.firestore {
           'expiresAtMs', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'orderCode', 'userId', 'buyerEmail', 'buyerTelegramChatId', 'recipientMode', 'recipientUsername',
+          'orderCode', 'userId', 'buyerEmail', 'buyerTelegramChatId',
+          'itemType', 'nftId', 'nftTitle', 'nftImageUrl', 'nftUnitPriceUah',
+          'serviceId', 'serviceTitle', 'serviceImageUrl', 'serviceUnitPriceUah', 'serviceTargetUrl',
+          'quantity', 'source',
+          'recipientMode', 'recipientUsername',
           'starsAmount', 'pricePerStarUah', 'discountPercent', 'baseTotalUah',
           'bonusUsedUah', 'uniqueKopecks', 'payableUah', 'cardId', 'cardBank',
           'cardNumberMasked', 'status', 'receiptHash', 'receiptFileName', 'receiptNote',
@@ -166,11 +170,29 @@ service cloud.firestore {
         && isValidId(data.userId)
         && isValidString(data.buyerEmail, 3, 160)
         && (!('buyerTelegramChatId' in data) || (isValidString(data.buyerTelegramChatId, 0, 20) && data.buyerTelegramChatId.matches('^([0-9]{5,20})?$')))
+        && (!('itemType' in data) || data.itemType in ['stars', 'nft', 'service'])
+        && (!('nftId' in data) || isValidString(data.nftId, 0, 80))
+        && (!('nftTitle' in data) || isValidString(data.nftTitle, 0, 120))
+        && (!('nftImageUrl' in data) || isValidString(data.nftImageUrl, 0, 320))
+        && (!('nftUnitPriceUah' in data) || (data.nftUnitPriceUah is number && data.nftUnitPriceUah >= 0 && data.nftUnitPriceUah <= 1000000))
+        && (!('serviceId' in data) || isValidString(data.serviceId, 0, 80))
+        && (!('serviceTitle' in data) || isValidString(data.serviceTitle, 0, 120))
+        && (!('serviceImageUrl' in data) || isValidString(data.serviceImageUrl, 0, 320))
+        && (!('serviceUnitPriceUah' in data) || (data.serviceUnitPriceUah is number && data.serviceUnitPriceUah >= 0 && data.serviceUnitPriceUah <= 1000000))
+        && (!('serviceTargetUrl' in data) || isValidString(data.serviceTargetUrl, 0, 240))
+        && (!('quantity' in data) || (data.quantity is number && data.quantity >= 1 && data.quantity <= 100))
+        && (!('source' in data) || data.source in ['web', 'bot'])
         && data.recipientMode in ['self', 'gift']
         && isValidString(data.recipientUsername, 4, 33)
         && data.recipientUsername.matches('^@[a-zA-Z0-9_]{3,32}$')
-        && data.starsAmount is number && data.starsAmount >= 50 && data.starsAmount <= 50000
-        && data.pricePerStarUah is number && data.pricePerStarUah >= 0.1 && data.pricePerStarUah <= 100
+        && (
+          (('itemType' in data) && data.itemType in ['nft', 'service'] && data.starsAmount is number && data.starsAmount >= 0 && data.starsAmount <= 50000) ||
+          (data.starsAmount is number && data.starsAmount >= 50 && data.starsAmount <= 50000)
+        )
+        && (
+          (('itemType' in data) && data.itemType in ['nft', 'service'] && data.pricePerStarUah is number && data.pricePerStarUah >= 0 && data.pricePerStarUah <= 100) ||
+          (data.pricePerStarUah is number && data.pricePerStarUah >= 0.1 && data.pricePerStarUah <= 100)
+        )
         && data.discountPercent is number && data.discountPercent >= 0 && data.discountPercent <= 30
         && data.baseTotalUah is number && data.baseTotalUah >= 0 && data.baseTotalUah <= 5000000
         && data.bonusUsedUah is number && data.bonusUsedUah >= 0 && data.bonusUsedUah <= data.baseTotalUah

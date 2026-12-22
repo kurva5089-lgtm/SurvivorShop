@@ -255,7 +255,7 @@ export function AdminDashboard({
     setBankVerifiedCheck(false);
     setAdminNote(selectedOrder?.adminNote || '');
     setSelectedReceipt(null);
-    if (!selectedOrder || !selectedOrder.receiptHash) return;
+    if (!selectedOrder || !selectedOrder.receiptHash || selectedOrder.status === 'completed') return;
     let active = true;
     setLoadingReceipt(true);
     void fetchOrderReceiptPreview(selectedOrder.id)
@@ -934,6 +934,15 @@ export function AdminDashboard({
                             <p className="text-[11px] font-mono text-slate-500 truncate">
                               SHA-256: {selectedOrder.receiptHash}
                             </p>
+                          </div>
+                        ) : selectedOrder.status === 'completed' ? (
+                          <div className="p-4 rounded-xl bg-[#0B0F17] border border-emerald-500/20 text-xs text-emerald-300 space-y-1">
+                            <p>Квитанция автоматически удалена из базы данных после успешной выдачи заказа.</p>
+                            {selectedOrder.receiptHash && (
+                              <p className="text-[11px] font-mono text-slate-500 truncate">
+                                SHA-256 (защита от дублей): {selectedOrder.receiptHash}
+                              </p>
+                            )}
                           </div>
                         ) : (
                           <div className="p-4 rounded-xl bg-[#0B0F17] border border-white/8 text-xs text-slate-400">

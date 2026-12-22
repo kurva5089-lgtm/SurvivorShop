@@ -509,6 +509,7 @@ const CLOUD_CORE_KEY = 'survivor_shop:core_v1';
 const CLOUD_RECEIPT_PREFIX = 'survivor_shop:receipt:';
 let dbDirty = false;
 const dirtyReceiptIds = new Set<string>();
+const deletedReceiptIds = new Set<string>();
 let tursoSchemaReady = false;
 
 interface TursoArg {
@@ -592,6 +593,7 @@ const TURSO_CREATE_TABLE_SQL =
 const TURSO_SELECT_SQL = 'SELECT value FROM shop_kv WHERE key = ? LIMIT 1';
 const TURSO_UPSERT_SQL =
   'INSERT INTO shop_kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at';
+const TURSO_DELETE_SQL = 'DELETE FROM shop_kv WHERE key = ?';
 
 async function tursoGetKey(key: string): Promise<string | null> {
   const stmts: TursoStatement[] = [];
@@ -617,14 +619,17 @@ async function tursoGetKey(key: string): Promise<string | null> {
   return typeof cell?.value === 'string' ? cell.value : null;
 }
 
-async function tursoSetEntries(entries: Array<{ key: string; value: string }>): Promise<boolean> {
-  if (entries.length === 0) return true;
+async function tursoSyncEntries(
+  upserts: Array<{ key: string; value: string }>,
+  deleteKeys: string[],
+): Promise<boolean> {
+  if (upserts.length === 0 && deleteKeys.length === 0) return true;
   const nowStr = String(Date.now());
   const stmts: TursoStatement[] = [];
   if (!tursoSchemaReady) {
     stmts.push({ sql: TURSO_CREATE_TABLE_SQL });
   }
-  for (const entry of entries) {
+  for (const entry of upserts) {
     stmts.push({
       sql: TURSO_UPSERT_SQL,
       args: [
@@ -632,6 +637,12 @@ async function tursoSetEntries(entries: Array<{ key: string; value: string }>): 
         { type: 'text', value: entry.value },
         { type: 'integer', value: nowStr },
       ],
+    });
+  }
+  for (const key of deleteKeys) {
+    stmts.push({
+      sql: TURSO_DELETE_SQL,
+      args: [{ type: 'text', value: key }],
     });
   }
   const payload = await tursoPipeline(stmts);
@@ -666,12 +677,21 @@ async function hydrateDbFromCloud(): Promise<void> {
       cards: Array.isArray(parsed.cards) && parsed.cards.length > 0 ? parsed.cards : defaults.cards,
       receipts: preservedReceipts,
     });
+    // Remove cached receipts for already-completed orders
+    for (const [ordId, ord] of Object.entries(db.orders)) {
+      if (ord.status === 'completed' && db.receipts[ordId]) {
+        delete db.receipts[ordId];
+      }
+    }
   } catch (err) {
     console.error('Turso DB hydrate failed:', err);
   }
 }
 
 async function fetchReceiptFromCloud(orderId: string): Promise<OrderReceipt | null> {
+  if (db.orders[orderId]?.status === 'completed') {
+    return null;
+  }
   const cached = db.receipts[orderId];
   const expectedHash = db.orders[orderId]?.receiptHash;
   if (cached && (!expectedHash || cached.receiptHash === expectedHash)) {
@@ -690,7 +710,15 @@ async function fetchReceiptFromCloud(orderId: string): Promise<OrderReceipt | nu
 }
 
 function markReceiptDirty(orderId: string): void {
+  deletedReceiptIds.delete(orderId);
   dirtyReceiptIds.add(orderId);
+  dbDirty = true;
+}
+
+function markReceiptDeleted(orderId: string): void {
+  delete db.receipts[orderId];
+  dirtyReceiptIds.delete(orderId);
+  deletedReceiptIds.add(orderId);
   dbDirty = true;
 }
 
@@ -698,15 +726,18 @@ async function flushDbToCloud(): Promise<void> {
   if (!isCloudStorageConfigured()) {
     dbDirty = false;
     dirtyReceiptIds.clear();
+    deletedReceiptIds.clear();
     return;
   }
 
   const shouldWriteCore = dbDirty;
   const receiptIds = Array.from(dirtyReceiptIds);
+  const removeIds = Array.from(deletedReceiptIds);
   dbDirty = false;
   dirtyReceiptIds.clear();
+  deletedReceiptIds.clear();
 
-  if (!shouldWriteCore && receiptIds.length === 0) return;
+  if (!shouldWriteCore && receiptIds.length === 0 && removeIds.length === 0) return;
 
   const entries: Array<{ key: string; value: string }> = [];
   if (shouldWriteCore) {
@@ -723,7 +754,8 @@ async function flushDbToCloud(): Promise<void> {
       });
     }
   }
-  await tursoSetEntries(entries);
+  const deleteKeys = removeIds.map((orderId) => `${CLOUD_RECEIPT_PREFIX}${orderId}`);
+  await tursoSyncEntries(entries, deleteKeys);
 }
 
 function saveDatabase(): void {
@@ -1483,7 +1515,10 @@ async function resolveOrderApproval(params: {
     buyer.updatedAt = now;
   }
 
+  // Auto-clean closed receipt image from memory, local JSON, and cloud DB (keep SHA-256 fingerprint for anti-fraud)
+  markReceiptDeleted(order.id);
   saveDatabase();
+  await flushDbToCloud();
 
   let buyerNotified = false;
   let referrerNotified = false;
@@ -1573,6 +1608,7 @@ async function resolveOrderRejection(params: {
   }
 
   saveDatabase();
+  await flushDbToCloud();
 
   let buyerNotified = false;
   const buyerChatId = order.buyerTelegramChatId || buyer?.telegramChatId || '';

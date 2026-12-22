@@ -797,6 +797,8 @@ export async function fetchAdminOverview(): Promise<AdminOverviewData> {
 
 export async function fetchOrderReceiptPreview(orderId: string): Promise<OrderReceipt | null> {
   if (isBackendOfflineMode()) {
+    const ord = fallbackOrders.find((o) => o.id === orderId);
+    if (ord?.status === 'completed') return null;
     return fallbackReceipts[orderId] || null;
   }
   const res = await apiRequest<{ receipt: OrderReceipt | null }>(
@@ -824,6 +826,10 @@ export async function adminApproveOrder(params: {
           }
         : o,
     );
+    if (fallbackReceipts[params.order.id]) {
+      delete fallbackReceipts[params.order.id];
+      saveLocalFallbackReceipts(fallbackReceipts);
+    }
     saveLocalFallbackOrders(fallbackOrders);
     return { referralBonusUah: 0, buyerNotified: false, referrerNotified: false };
   }
